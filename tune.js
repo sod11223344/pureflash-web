@@ -67,10 +67,31 @@ export async function tune({ onStatus, device, only } = {}) {
       out.step.push({ id: v.id, ms: +ms.toFixed(1), diff: +d.toExponential(1), cfg: v });
     } catch (e) { out.step.push({ id: v.id, ms: null, note: String(e.message || e).slice(0, 120) }); }
   }
-  const ok = out.step.filter(x => x.ms && x.diff < (x.cfg.half ? 2e-2 : 1e-3)).sort((a, b) => a.ms - b.ms), best = ok[0];
+  const ok = out.step.filter(x => x.ms && x.diff < (x.cfg.half ? 2e-2 : 1e-3)).sort((a, b) => a.ms - b.ms);
+  // half precision only when it is clearly faster: the same kernel in f32 within 5 % wins (measured on the A15: 513 vs 498 ms, f32 has zero error)
+  let best = ok[0];
+  if (best?.cfg.half) { const twin = ok.find(x => !x.cfg.half && x.cfg.v4 === best.cfg.v4 && x.cfg.split === best.cfg.split && x.cfg.R === best.cfg.R); if (twin && twin.ms <= best.ms * 1.05) best = twin; }
   const base = out.step[0].ms, g = out.gemmBest === "vec4";
   out.best = best ? { v4: best.cfg.v4, split: best.cfg.split, R: best.cfg.R, half: best.cfg.half, g4: g } : null;
   out.layerMsNow = +(base + g0.ms).toFixed(1); out.layerMsBest = best ? +(best.ms + (g ? g1.ms : g0.ms)).toFixed(1) : null;
+  // dispatch overhead and batch scaling: if time hardly grows with more rows, the cost is per dispatch and several windows could share one set of dispatches
+  try {
+    onStatus?.("dispatch");
+    const emptyP = pipe("@group(0) @binding(0) var<storage, read_write> o: array<u32>; @compute @workgroup_size(1) fn main() { o[0] = o[0] + 1u; }"), eg = dev.createBindGroup({ layout: emptyP.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: bBR } }] });
+    const emptyRun = async () => { const e = dev.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(emptyP); c.setBindGroup(0, eg); for (let s = 0; s < SEQ; s++) c.dispatchWorkgroups(1); c.end(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); };
+    out.dispatchUs = +((await time(emptyRun)) * 1000 / SEQ).toFixed(1);
+    const cfg = best ? best.cfg : VARIANTS[0], scale = {};
+    for (const bb of [64, 128]) {
+      onStatus?.("batch " + bb);
+      const gB = dev.createBuffer({ size: 2 * SEQ * bb * 768 * 4, usage: U.STORAGE }), yB = dev.createBuffer({ size: SEQ * 2 * bb * 256 * 4, usage: U.STORAGE });
+      const sd2 = new Uint32Array(SEQ * 64); for (let s = 0; s < SEQ; s++) { sd2[s * 64] = SEQ; sd2[s * 64 + 1] = bb; sd2[s * 64 + 2] = s; }
+      const st2 = mk(sd2, U.UNIFORM | U.COPY_DST), p = pipe((cfg.v4 ? KERNELS.STEP4 : cfg.split ? KERNELS.STEP2 : KERNELS.STEP)(cfg.R, cfg.half));
+      const gr = []; for (let s = 0; s < SEQ; s++) gr.push(dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: gB } }, { binding: 1, resource: { buffer: cfg.half ? bRt16 : bRt } }, { binding: 2, resource: { buffer: bBR } }, { binding: 3, resource: { buffer: yB } }, { binding: 4, resource: { buffer: st2, offset: s * 256, size: 16 } }] }));
+      scale[bb] = +(await time(async () => { const e = dev.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(p); for (let s = 0; s < SEQ; s++) { c.setBindGroup(0, gr[s]); c.dispatchWorkgroups(Math.ceil(bb / cfg.R), 2, cfg.split && !cfg.v4 ? 4 : 1); } c.end(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); })).toFixed(1);
+      [gB, yB, st2].forEach(b => b.destroy());
+    }
+    out.batchScale = scale;
+  } catch (e) { out.probeError = String(e.message || e).slice(0, 100); }
   [bX, bWt, bBW, bRt, bRt16, bBR, bG, bY, ub, steps].forEach(b => b?.destroy()); if (!device) dev.destroy();
   return out;
 }

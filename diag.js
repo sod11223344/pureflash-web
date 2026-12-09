@@ -208,12 +208,34 @@ export async function diagPage({ h, card, dim }) {
     const { tune } = await import("./tune.js"), r = await tune({ device: await device(true), onStatus: x => { status.textContent = x; } });
     R.tests.tune = r; status.textContent = "";
     const rows = [...r.gemm.map(g => ["GEMM " + g.id, `${g.ms} ms ${g.diff ? "· diff " + g.diff : ""}`]), ...r.step.map(x => [x.id, x.ms ? `${x.ms} ms · diff ${x.diff}` : (x.note || "—")]),
-      [L("الطبقة الآن / الأفضل", "layer now / best"), `${r.layerMsNow} / ${r.layerMsBest ?? "—"} ms`, r.layerMsBest && r.layerMsBest < r.layerMsNow * 0.9 ? "ok" : ""], [L("الاختيار", "choice"), JSON.stringify(r.best)]];
+      ...(r.dispatchUs != null ? [[L("زمن الإرسال الفارغ", "empty dispatch"), `${r.dispatchUs} µs`], [L("خطوات الطبقة: دفعة 64 / 128", "layer steps: batch 64 / 128"), `${r.batchScale?.[64]} / ${r.batchScale?.[128]} ms`]] : []), [L("الطبقة الآن / الأفضل", "layer now / best"), `${r.layerMsNow} / ${r.layerMsBest ?? "—"} ms`, r.layerMsBest && r.layerMsBest < r.layerMsNow * 0.9 ? "ok" : ""], [L("الاختيار", "choice"), JSON.stringify(r.best)]];
     show("tune", L("٩. ضبط النواة لهذا الجهاز (طبقة نافذة 2 ث)", "9. Kernel tuning for this device (one 2 s layer)"), rows); save();
     const box = out.querySelector("#d-tune");
     box.append(h("div", { className: "row" },
       h("button", { className: "primary", disabled: !r.best, onclick: () => { localStorage.setItem("pf.tune", JSON.stringify(r.best)); status.textContent = L("طُبّق: يسري على الإزالة التالية", "Applied: used from the next removal"); } }, L("استخدم الأسرع", "Use the fastest")),
       h("button", { onclick: () => { localStorage.removeItem("pf.tune"); status.textContent = L("أُعيد الافتراضي", "Defaults restored"); } }, L("إعادة الافتراضي", "Restore defaults"))));
+  }
+
+  // ---------- 10. the whole engine (downloads about 160 MB once through the site cache; asks first)
+  async function fullEngine() {
+    if (!adapter) return;
+    const ai = await import("./ai.js"), { tuneChoice } = await import("./device.js"), ws = windowSeconds({ ios: isIOS(), memoryHint: navigator.deviceMemory, webgpu: true, gpuBuffer: adapter.limits.maxStorageBufferBindingSize, mobile: isIOS() });
+    let live = 0, peak = 0; const sizes = new WeakMap(), cb = GPUDevice.prototype.createBuffer, dd = GPUBuffer.prototype.destroy;
+    GPUDevice.prototype.createBuffer = function (d) { const b = cb.call(this, d); sizes.set(b, d.size); live += d.size; if (live > peak) peak = live; return b; };
+    GPUBuffer.prototype.destroy = function () { const s = sizes.get(this); if (s) { live -= s; sizes.delete(this); } return dd.call(this); };
+    const rows = []; mark("full engine load");
+    try {
+      const t0 = performance.now(), eng = await ai.load("webgpu", { tune: tuneChoice(), onStatus: s => { status.textContent = String(s); } }), tl = (performance.now() - t0) / 1000;
+      mark("full engine run"); const n = 48000 * 10, x = new Float32Array(n); for (let i = 0; i < n; i++) x[i] = 0.2 * Math.sin(i * 0.031) * Math.sin(i * 0.0002) + 0.1 * Math.sin(i * 0.17) + (Math.random() - 0.5) * 0.03;
+      await ai.removeMusic(eng, [x.subarray(0, 48000 * 2)], { window: ws * 48000 });       // warm-up
+      const t1 = performance.now(); await ai.removeMusic(eng, [x], { window: ws * 48000 }); const tr = (performance.now() - t1) / 1000;
+      R.tests.full = { loadS: +tl.toFixed(1), runS: +tr.toFixed(1), rtf: +(10 / tr).toFixed(2), peakMB: Math.round(peak / 1e6), liveMB: Math.round(live / 1e6), window: ws, tune: tuneChoice() };
+      rows.push([L("تحميل المحرك", "engine load"), `${tl.toFixed(1)} s`], [L("10 ثوانٍ صوت (أحادي)", "10 s of audio (mono)"), `${tr.toFixed(1)} s → ${(10 / tr).toFixed(2)}× ${L("من زمن الصوت", "real time")}`, 10 / tr >= 0.5 ? "ok" : ""],
+        [L("ذروة ذاكرة GPU", "peak GPU memory"), `${Math.round(peak / 1e6)} MB`], [L("نافذة / ضبط", "window / tuning"), `${ws} s / ${JSON.stringify(tuneChoice())}`]);
+      unmark();
+    } catch (e) { rows.push([L("فشل", "failed"), String(e.message || e).slice(0, 200), "bad"]); R.tests.full = { ok: false, error: String(e.message || e).slice(0, 200) }; unmark(); }
+    GPUDevice.prototype.createBuffer = cb; GPUBuffer.prototype.destroy = dd;
+    show("full", L("١٠. المحرك الكامل (صوت تجريبي)", "10. Whole engine (test sound)"), rows); save(); status.textContent = "";
   }
 
   // ---------- 7. estimate and comparison
@@ -232,7 +254,7 @@ export async function diagPage({ h, card, dim }) {
     save();
   }
 
-  const heavy = new Set(["memory", "sustained", "tuneTest"]);
+  const heavy = new Set(["memory", "sustained", "tuneTest", "fullEngine"]);
   const run = (fn, label) => async e => { if (heavy.has(fn.name) && !confirm(L("هذا اختبار ثقيل: قد يبطئ الجهاز أو يعيد تحميل الصفحة. تابع؟", "This is a heavy test: it may slow the device or reload the page. Continue?"))) return; const b = e.target; b.disabled = true; status.textContent = label; try { await fn(); } catch (err) { status.textContent = String(err.message || err); } b.disabled = false; if (fn !== sustained) status.textContent = ""; estimate(); };
   const safe = async () => { await info(); await gpuBench(); await ortGpu(); await wasm(); };
   const copy = () => { navigator.clipboard?.writeText(JSON.stringify(R, null, 1)); status.textContent = L("نُسخ التقرير", "Report copied"); };
@@ -244,6 +266,7 @@ export async function diagPage({ h, card, dim }) {
         h("button", { className: "primary", onclick: run(safe, L("جارٍ القياس…", "Measuring…")) }, L("١–٤ اختبارات آمنة", "1–4 safe tests")),
         h("button", { onclick: run(memory, L("اختبار الذاكرة…", "Memory test…")) }, L("٥ حدود الذاكرة (قد تعيد تحميل الصفحة)", "5 memory limits (may reload the page)")),
         h("button", { onclick: run(tuneTest, L("ضبط النواة…", "Tuning…")) }, L("٩ ضبط النواة (نحو دقيقة)", "9 Kernel tuning (about a minute)")),
+        h("button", { onclick: run(fullEngine, L("المحرك الكامل…", "Whole engine…")) }, L("١٠ المحرك الكامل (تنزيل نحو 160 MB مرة واحدة)", "10 Whole engine (downloads about 160 MB once)")),
         h("button", { onclick: run(sustained, L("حمل مستمر…", "Sustained load…")) }, L("٦ حمل 45 ثانية", "6 45 s load")),
         h("button", { onclick: copy }, L("نسخ التقرير", "Copy report"))), status),
     out];
