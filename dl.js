@@ -27,13 +27,17 @@ const OEMBED = {
 export async function info(url) {
   const p = platform(url);
   if (p) {
-    if (!OEMBED[p]) return { kind: "platform", platform: p, limited: true };
-    try {
+    let out = { kind: "platform", platform: p };
+    if (OEMBED[p]) try {
       const r = await fetch(OEMBED[p](url), { referrerPolicy: "no-referrer", credentials: "omit" });
-      if (!r.ok) return { kind: "platform", platform: p, error: "HTTP " + r.status };
-      const j = await r.json();
-      return { kind: "platform", platform: p, title: text(j.title || (j.html || "").replace(/<[^>]+>/g, " ")).slice(0, 140), author: j.author_name, thumb: j.thumbnail_url };
-    } catch (e) { return { kind: "platform", platform: p, error: "network" }; }
+      if (r.ok) { const j = await r.json(); Object.assign(out, { title: text(j.title || (j.html || "").replace(/<[^>]+>/g, " ")).slice(0, 140), author: j.author_name, thumb: j.thumbnail_url }); }
+    } catch {}
+    if (!out.title || !out.thumb) try {                                        // the site's own tiny worker reads the page's public link-preview tags
+      const r = await fetch("/api/info?url=" + encodeURIComponent(url));
+      if (r.ok) { const j = await r.json(); out.title ||= text(j.title); out.thumb ||= j.thumb; out.description = text(j.description); out.pageStatus = j.status; out.hasVideoTag = j.video; }
+    } catch {}
+    if (!out.title && !out.thumb) out.limited = true;
+    return out;
   }
   return probe(url);
 }
@@ -42,7 +46,7 @@ export async function info(url) {
 export async function probe(url) {
   let r;
   try { r = await fetch(url, { referrerPolicy: "no-referrer", credentials: "omit" }); }       // Content-Length is readable cross-origin; Content-Range is not (unless exposed)
-  catch { return { kind: "blocked" }; }                                         // CORS or network
+  catch { return viaWorker(url); }                                              // CORS or network: try the site's relay (media files only)
   const type = (r.headers.get("content-type") || "").split(";")[0], total = +r.headers.get("content-length") || 0;
   try { await r.body?.cancel(); } catch {}
   if (!r.ok) return { kind: "http", status: r.status };
@@ -51,14 +55,23 @@ export async function probe(url) {
   try { const q = await fetch(url, { headers: { Range: "bytes=0-0" }, referrerPolicy: "no-referrer", credentials: "omit" }); ranges = q.status === 206; await q.body?.cancel(); } catch {}
   return { kind: "media", type: type === "application/octet-stream" ? guessType(url) : type, total, ranges: ranges && total > 0 };
 }
+async function viaWorker(url) {
+  try {
+    const q = await fetch("/api/media?url=" + encodeURIComponent(url), { headers: { Range: "bytes=0-0" } });
+    const type = (q.headers.get("content-type") || "").split(";")[0], cr = /\/(\d+)$/.exec(q.headers.get("content-range") || "");
+    try { await q.body?.cancel(); } catch {}
+    if (!q.ok || !/^(video|audio)\/|octet-stream/.test(type) || !cr) return { kind: "blocked" };
+    return { kind: "media", type: type === "application/octet-stream" ? guessType(url) : type, total: +cr[1], ranges: q.status === 206, via: true };
+  } catch { return { kind: "blocked" }; }
+}
 const guessType = u => /\.(mp3|m4a|aac|wav|flac|ogg|opus)(\?|$)/i.test(u) ? "audio/mp4" : "video/mp4";
 
 // ---------------------------------------------------------------- jobs (state survives a reload: the pieces are on disk)
 const jobs = new Map(), listeners = new Set();
 const saved = () => { try { return JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { return []; } };
 const persist = () => {
-  try { localStorage.setItem(KEY, JSON.stringify([...jobs.values()].filter(j => j.state !== "done").map(({ id, url, name, type, total, done, pieces, ranges, state }) =>
-    ({ id, url, name, type, total, done, pieces, ranges, state: state === "running" || state === "queued" ? "paused" : state })))); } catch {}
+  try { localStorage.setItem(KEY, JSON.stringify([...jobs.values()].filter(j => j.state !== "done").map(({ id, url, name, type, total, done, pieces, ranges, via, state }) =>
+    ({ id, url, name, type, total, done, pieces, ranges, via, state: state === "running" || state === "queued" ? "paused" : state })))); } catch {}
 };
 const emit = () => { persist(); listeners.forEach(f => f()); };
 export const onChange = f => { listeners.add(f); return () => listeners.delete(f); };
@@ -68,7 +81,7 @@ for (const r of saved()) jobs.set(r.id, { ...r, speed: 0, abort: null });
 export function add(url, meta) {
   const id = crypto.randomUUID?.() || String(Date.now()) + Math.random().toString(16).slice(2);
   const name = decodeURIComponent((new URL(url).pathname.split("/").pop() || "media")) || "media";
-  jobs.set(id, { id, url, name, type: meta.type, total: meta.total || 0, done: 0, pieces: 0, ranges: !!meta.ranges, state: "queued", speed: 0, abort: null });
+  jobs.set(id, { id, url, name, type: meta.type, total: meta.total || 0, done: 0, pieces: 0, ranges: !!meta.ranges, via: !!meta.via, state: "queued", speed: 0, abort: null });
   emit(); pump(); return id;
 }
 export const pause = id => { const j = jobs.get(id); if (j?.abort) j.abort.abort(); else if (j?.state === "queued") { j.state = "paused"; emit(); } };
@@ -98,7 +111,7 @@ async function run(j) {
     if (!j.ranges) { j.done = 0; j.pieces = 0; }                                  // without Range support a stop means starting over
     while (!j.total || j.done < j.total) {
       const from = j.done, to = j.total ? Math.min(j.total, from + tune.piece) - 1 : null;
-      const r = await fetch(j.url, { signal: j.abort.signal, referrerPolicy: "no-referrer", credentials: "omit", headers: j.ranges ? { Range: `bytes=${from}-${to ?? ""}` } : {} });
+      const r = await fetch(j.via ? "/api/media?url=" + encodeURIComponent(j.url) : j.url, { signal: j.abort.signal, referrerPolicy: "no-referrer", credentials: "omit", headers: j.ranges ? { Range: `bytes=${from}-${to ?? ""}` } : {} });
       if (!r.ok) throw Object.assign(new Error("HTTP " + r.status), { code: "http" });
       if (j.ranges && r.status !== 206) throw Object.assign(new Error("range"), { code: "range" });
       const h = await d.getFileHandle(`${j.id}.${j.pieces}`, { create: true }), w = await h.createWritable();
