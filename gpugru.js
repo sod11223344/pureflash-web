@@ -148,7 +148,7 @@ function toHalf(a) {
 }
 
 export class GpuBandit {
-  static async create(ort, { base = "models/seg/", onBytes, onStatus } = {}) {
+  static async create(ort, { base = "models/seg2/", onBytes, onStatus } = {}) {
     const self = new GpuBandit(); self.ort = ort;
     const fetchBytes = async url => {
       let r; try { r = await fetch(url); } catch (e) { throw new StageError("model", `تعذّر تنزيل ${url}`, e); }

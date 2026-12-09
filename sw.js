@@ -2,7 +2,7 @@
 importScripts("version.js");
 const CACHE = "pureflash-web-" + self.PF_VERSION;   // a new version number = a new cache; older ones are deleted on activation
 const BIG = "pureflash-engine-1";          // runtime (vendor/) files: cached on first use, kept across app updates
-const MODELS = "pureflash-models-3";       // model files: bump the number whenever a file under models/ changes under the same name
+const MODELS = "pureflash-models-4";       // model files: bump the number whenever a file under models/ changes under the same name
 const FILES = ["./", "index.html", "styles.css", "boot.js", "app.js", "i18n.js", "store.js", "subs.js", "device.js", "stft.js",
   "stft_reference.json", "ai.js", "aiworker.js", "gpugru.js", "asrworker.js", "audio.js", "log.js", "version.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
 
