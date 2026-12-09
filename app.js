@@ -277,9 +277,11 @@ function aiPanel(item, video, localUrl) {
 let worker = null;
 async function deviceCard(item, video) {
   const caps = await probe();
-  // measured on a 16-core PC (4 s window): wasm 1/2/4/8 threads 18.0/10.1/6.3/5.1 s, WebGPU 5.9 s. With an isolated page and enough cores the threaded
-  // CPU engine is the faster and the lighter on memory; otherwise WebGPU; otherwise single-thread wasm.
-  const ep = caps.threads && caps.wasm && caps.cores >= 6 ? "wasm" : caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
+  // engine by measurement: every finished run stores seconds per 4 s window for the engine used; once both are known the faster wins.
+  // Before that: WebGPU (GRU on our own kernels, measured 1.2 s/window on the test PC) when available, else threaded or single-thread wasm.
+  const speed = JSON.parse(localStorage.getItem("pf.speed") || "{}");
+  const cpuOk = caps.wasm && (caps.threads || !caps.webgpu);
+  const ep = caps.webgpu && cpuOk && speed.webgpu && speed.wasm ? (speed.webgpu <= speed.wasm ? "webgpu" : "wasm") : caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
   const secs = h("select", {}, ...[10, 20, 30].map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
   const result = h("div");
   const run = h("button", { className: "primary", disabled: !ep, onclick: async () => {
@@ -291,7 +293,7 @@ async function deviceCard(item, video) {
       const ai = await import("./ai.js"), { extract } = await import("./audio.js");
       log("process", "start", { name: item.name, size: item.size, at: +video.currentTime.toFixed(1), secs: +secs.value, ep });
       const got = await extract(await store.file(item), video.currentTime, +secs.value, { onStage: s => { stage = s; } });
-      const chans = got.channels, seconds = chans[0].length / 48000;
+      const chans = got.channels, seconds = chans[0].length / 48000, nch = chans.length;
       stage = "model";
       worker ||= new Worker("aiworker.js", { type: "module" });
       const clean = await new Promise((ok, bad) => {
@@ -308,7 +310,9 @@ async function deviceCard(item, video) {
         const tRun = performance.now();
         worker.postMessage({ type: "run", ep, channels: chans }, chans.map(c => c.buffer));
       });
-      const took = clean.took, blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
+      const took = clean.took, perWin = took / (nch * Math.max(1, Math.ceil((seconds * 48000 - 192000) / 96000) + 1));
+      speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed));
+      const blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
       log("process", "done", { seconds, took: +took.toFixed(1), ep });
       job.done = true; paintTasks();
       result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${seconds.toFixed(0)} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
@@ -452,8 +456,31 @@ async function settings() {
         try { const r = await checkSTFT(); check.textContent = `STFT: ${t("max_error")} ${r.worst.toExponential(1)} · ${t("round_trip")} ${r.roundTripDb.toFixed(0)} dB · ${r.ms.toFixed(0)} ms`; }
         catch (e) { check.textContent = String(e.message || e); }
       } }, t("run_check")), check),
+    speedCard(),
     diagCard(),
     card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
+}
+
+// measures this device: one 4 s window per engine (the second run, after warm-up); the faster engine is used from then on
+function speedCard() {
+  const out = h("p", { className: "dim", dir: "ltr" });
+  const show = () => { const s = JSON.parse(localStorage.getItem("pf.speed") || "{}"); out.textContent = Object.entries(s).map(([k, v]) => `${k}: ${v} s / 4 s`).join("  ·  "); };
+  show();
+  const btn = h("button", { onclick: async () => {
+    btn.disabled = true; const caps = await probe(), speed = {};
+    const sr = 48000, ch = new Float32Array(4 * sr);
+    for (let i = 0; i < ch.length; i++) { const x = i / sr; ch[i] = 0.2 * Math.sin(2 * Math.PI * 220 * x) + 0.15 * Math.sin(2 * Math.PI * 330 * x) + (Math.sin(2 * Math.PI * 3 * x) > 0.3 ? 0.2 * Math.sin(2 * Math.PI * (150 + 60 * Math.sin(2 * Math.PI * 2 * x)) * x) : 0); }
+    for (const ep of [caps.webgpu && "webgpu", caps.wasm && (caps.threads || !caps.webgpu) && "wasm"].filter(Boolean)) {
+      out.textContent = `${t("working")} ${ep}…`;
+      const w = new Worker("aiworker.js", { type: "module" });
+      const run = () => new Promise((ok, bad) => { w.onmessage = ({ data: m }) => { if (m.type === "done") ok(m.took); if (m.type === "error") bad(new Error(m.message)); if (m.type === "log") log(m.stage, m.message, m.data); }; w.postMessage({ type: "run", ep, channels: [ch.slice()] }); });
+      try { await run(); speed[ep] = +(await run()).toFixed(2); } catch (e) { logError("process", e); }
+      w.terminate();
+    }
+    if (Object.keys(speed).length) localStorage.setItem("pf.speed", JSON.stringify(speed));
+    show(); btn.disabled = false;
+  } }, t("measure"));
+  return card(h("h2", {}, t("speed")), dim(t("speed_note")), btn, out);
 }
 
 // the log is plain text kept on the device: copy it and send it when something fails

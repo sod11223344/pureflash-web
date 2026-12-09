@@ -28,7 +28,7 @@ async function bytes(name, onBytes) {
   return all;
 }
 
-export async function load(ep, { onStatus, onBytes, threads } = {}) {
+export async function load(ep, { onStatus, onBytes, threads, usePipeline = true } = {}) {
   let ort;
   try { ort = await import("./vendor/ort/ort.all.min.mjs"); } catch (e) { throw new StageError("model", "تعذّر تحميل مكتبة التشغيل", e); }
   const base = new URL("./vendor/ort/", location.href).href, name = "ort-wasm-simd-threaded.jsep";
@@ -41,6 +41,16 @@ export async function load(ep, { onStatus, onBytes, threads } = {}) {
       ort.env.wasm.wasmPaths = { mjs: base + name + ".mjs", wasm: URL.createObjectURL(new Blob(blobs, { type: "application/wasm" })) };
     }
   } catch {}
+  if (ep === "webgpu" && usePipeline) {                      // GRU layers on our own WGSL kernels, the rest on WebGPU (see gpugru.js)
+    ort.env.wasm.numThreads = 1;
+    try {
+      onStatus?.("model");
+      const { GpuBandit } = await import("./gpugru.js");
+      const gb = await GpuBandit.create(ort, { onBytes, onStatus });
+      const session = { run: async ({ spec }) => ({ stems: { data: await gb.run(spec.data, spec.dims[3]) } }) };
+      return { ort, session, ep, threads: 1, pipeline: true };
+    } catch (e) { log("session", "gpu pipeline unavailable, using the plain graph", String(e && e.message || e).slice(0, 160)); }
+  }
   ort.env.wasm.numThreads = threads || (crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1);
   onStatus?.("model");
   const model = await bytes(MODEL, onBytes);

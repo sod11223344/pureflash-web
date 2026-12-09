@@ -1,4 +1,6 @@
 const S = {
+  speed: ["سرعة هذا الجهاز", "Speed of this device"], measure: ["قياس السرعة واختيار المحرك الأسرع", "Measure and pick the faster engine"],
+  speed_note: ["يشغّل نافذة صوت 4 ثوانٍ على كل محرك (يحمّل النموذج) ويحفظ الأسرع لهذا الجهاز.", "Runs one 4 s window on each engine (loads the model) and keeps the faster one for this device."],
   fail_at: ["فشل في مرحلة", "Failed at stage"], stage_read: ["قراءة الملف", "reading the file"], stage_container: ["تحليل الحاوية", "reading the container"],
   stage_decode: ["فك ترميز الصوت", "decoding the sound"], stage_model: ["تحميل النموذج", "loading the model"], stage_session: ["تهيئة المحرك", "starting the engine"],
   stage_process: ["المعالجة", "processing"], stage_page: ["الصفحة", "page"],
