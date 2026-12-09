@@ -51,18 +51,18 @@ export async function roofline({ onStatus } = {}) {
   const adapter = await navigator.gpu.requestAdapter(); if (!adapter) throw new Error("no WebGPU");
   const f16 = adapter.features.has("shader-f16"), ts = adapter.features.has("timestamp-query");
   const dev = await adapter.requestDevice({ requiredFeatures: [...(f16 ? ["shader-f16"] : []), ...(ts ? ["timestamp-query"] : [])], requiredLimits: { maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 1 << 26), maxBufferSize: Math.min(adapter.limits.maxBufferSize, 1 << 26) } });
-  const out = { f16, timestamps: ts, fma: {}, lds: null, mem: null, latency: {} };
+  const out = { features: [...adapter.features], f16, timestamps: ts, fma: {}, lds: null, mem: null, latency: {} };
   const MB64 = 1 << 26, inB = dev.createBuffer({ size: MB64, usage: U.STORAGE | U.COPY_DST });
-  dev.queue.writeBuffer(inB, 0, new Float32Array(Array.from({ length: 1024 }, (_, i) => i < 4 ? 0.9999 : i < 8 ? 0.0001 : 0.5)));
+  dev.queue.writeBuffer(inB, 0, new Float32Array(Array.from({ length: 1024 }, (_, i) => i < 4 ? 0.5 : i < 8 ? 0.25 : 0.5)));
   const oB = dev.createBuffer({ size: 1 << 25, usage: U.STORAGE | U.COPY_SRC });
   const un = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
   const pipe = code => { const m = dev.createShaderModule({ code }); m.getCompilationInfo?.().then(i => { for (const x of i.messages) if (x.type === "error") (out.errors ||= []).push(x.message.slice(0, 120)); }); return dev.createComputePipeline({ layout: "auto", compute: { module: m, entryPoint: "main" } }); };
-  const rbk = dev.createBuffer({ size: 16, usage: U.MAP_READ | U.COPY_DST });
+  let lastV = null; const rbk = dev.createBuffer({ size: 16, usage: U.MAP_READ | U.COPY_DST });
   const run = async (p, groups, args) => {
     dev.pushErrorScope("validation"); dev.queue.writeBuffer(un, 0, new Uint32Array(args));
     const bg = dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: inB } }, { binding: 1, resource: { buffer: oB } }, { binding: 2, resource: { buffer: un } }] });
     const e = dev.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(p); c.setBindGroup(0, bg); c.dispatchWorkgroups(groups); c.end(); e.copyBufferToBuffer(oB, 0, rbk, 0, 16);
-    const t0 = performance.now(); dev.queue.submit([e.finish()]); await rbk.mapAsync(GPUMapMode.READ); rbk.getMappedRange(); rbk.unmap(); const dt = performance.now() - t0; const er = await dev.popErrorScope(); if (er) (out.errors ||= []).push(String(er.message).slice(0, 160)); return dt;
+    const t0 = performance.now(); dev.queue.submit([e.finish()]); await rbk.mapAsync(GPUMapMode.READ); lastV = new Float32Array(rbk.getMappedRange().slice(0)); rbk.unmap(); const dt = performance.now() - t0; const er = await dev.popErrorScope(); if (er) (out.errors ||= []).push(String(er.message).slice(0, 160)); return dt;
   };
   // the GPU clock rises only under load: burn about 0.4 s before each measurement
   const warm = async p => { const t0 = performance.now(); while (performance.now() - t0 < 400) await run(p, 512, [1024, 0, 0, 0]); };
@@ -88,6 +88,8 @@ export async function roofline({ onStatus } = {}) {
       const groups = threads / 64;
       out.fma[name + " " + threads] = await slope(p, groups, it => [it, 0, 0, 0], threads * 8 * 4 * 2);       // 8 vec4 fma per iteration = 64 flop
     }
+    // proof that the arithmetic really ran: thread 0 starts at sum 2.6 and the recurrence x = x*0.5 + 0.25 converges to 0.5 per register, so 8 registers give 4.0 only if the loop executed
+    await run(p, 8, [300, 0, 0, 0]); out.verify = out.verify || {}; out.verify[name] = +lastV[0].toFixed(4);
   }
   onStatus?.("workgroup memory");
   out.lds = await slope(pipe(LDS), 512, it => [it, 0, 0, 0], 512 * 256 * 64);   // bytes read per iteration; reported as GB/s
@@ -97,3 +99,4 @@ export async function roofline({ onStatus } = {}) {
   inB.destroy(); oB.destroy(); dev.destroy();
   return out;
 }
+export { FMA as FMA_CODE };
