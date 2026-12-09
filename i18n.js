@@ -1,9 +1,11 @@
 const S = {
+  tmp_clean: ["تنظيف الملفات المؤقتة العالقة", "Clean leftover temporary files"], tmp_none: ["لا توجد ملفات عالقة.", "No leftover files."], tmp_confirm: ["حذف {n} ملفًا مؤقتًا ({s}) لا ينتمي إلى مكتبتك؟", "Delete {n} temporary files ({s}) that belong to no library item?"],
+  mdl_ios: ["على الآيفون يُجرَّب بحذر ويُعطَّل تلقائيًا إن تعطّلت الصفحة.", "On iPhone it is tried carefully and switched off automatically if the page crashes."], mdl_space: ["لا توجد مساحة تخزين كافية (يلزم نحو 450 ميجابايت).", "Not enough free storage (about 450 MB needed)."],
   update_ready: ["إصدار جديد جاهز", "A new version is ready"], update_now: ["تحديث الآن", "Update now"],
   mdl_title: ["نماذج الكلام", "Speech models"], mdl_base: ["Base (نحو 77 ميجابايت) مدمج دائمًا وسريع. Small أدق خصوصًا لليابانية والإيطالية ومع الموسيقى، وأبطأ نحو 2.7 مرة.", "Base (about 77 MB) is always built in and fast. Small is more accurate, especially for Japanese and Italian and with music, and about 2.7 times slower."],
   mdl_get: ["تنزيل Small (نحو 250 ميجابايت)", "Download Small (about 250 MB)"], mdl_del: ["حذف Small من الجهاز", "Remove Small from this device"], mdl_use: ["استخدام Small في التفريغ", "Use Small for transcription"],
   mdl_have: ["Small محمّل على هذا الجهاز.", "Small is on this device."], mdl_note: ["اختياري: يُنزَّل من huggingface.co مرة واحدة ويبقى في المتصفح.", "Optional: downloaded once from huggingface.co and kept in the browser."],
-  mdl_weak: ["لا يُنصح بـSmall لهذا الجهاز (ذاكرة أو معالج محدود).", "Small is not advised on this device (limited memory or processor)."], mdl_confirm: ["تنزيل نحو 250 ميجابايت من huggingface.co؟", "Download about 250 MB from huggingface.co?"],
+  mdl_weak: ["Small غير متاح لهذا الجهاز (ذاكرة أو معالج محدود، أو تعطّل سابقًا).", "Small is not available on this device (limited memory or processor, or it crashed before)."], mdl_confirm: ["تنزيل نحو 250 ميجابايت من huggingface.co؟", "Download about 250 MB from huggingface.co?"],
   editor: ["المونتاج", "Editor"],
   dl_start: ["تحميل إلى هذا الجهاز", "Download to this device"], dl_pause: ["إيقاف", "Pause"], dl_resume: ["استئناف", "Resume"], dl_done: ["اكتمل التحميل:", "Downloaded:"],
   dl_queued: ["في الانتظار", "Queued"], dl_running: ["يحمّل", "Downloading"], dl_paused: ["متوقف", "Paused"], dl_done_: ["", ""],

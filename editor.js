@@ -120,8 +120,73 @@ async function mixWindow(P, lay, w0, w1, fileOf) {
   return mix;
 }
 
+
+// Audio-only edit of one clip (volume, music removal, trim): the picture is copied sample by sample, never decoded or re-encoded, so size, frame rate, HDR and quality stay exactly
+// as in the source. The cut starts at the first key frame at or after "from" and ends at the last key frame at or before "to". Only MP4/MOV with H.264/HEVC.
+export async function canCopy(P, fileOf) {
+  if (P.clips.length !== 1 || P.texts.length || P.images.length || P.trans !== "none" || P.res !== "source") return null;
+  const c = P.clips[0]; if (Math.abs(c.speed - 1) > 1e-6) return null;
+  const f = await fileOf(c.item), info = await openVideo(f).catch(() => null);
+  if (!info || !/^(avc|hvc|hev)/.test(info.codec)) return null;
+  if (P.subs) return null;                                    // burned subtitles need the picture
+  const r = cutPoints(info, c); if (!r) return null;
+  return { file: f, info, cut: r };
+}
+// key-frame aligned cut: start within 0.5 s after "from"; end at the end of the file or within 0.5 s before "to". Otherwise the picture must be re-encoded.
+function cutPoints(info, c) {
+  const secOf = i => (info.cts[i] - info.shift) / info.ts, atEnd = c.to >= info.duration - 0.05;
+  let a = 0; while (a < info.count && !(info.key[a] && secOf(a) >= c.from - 0.05)) a++;
+  if (a >= info.count || secOf(a) - c.from > 0.5) return null;
+  let b = info.count;
+  if (!atEnd) { b = -1; for (let i = info.count - 1; i > a; i--) if (info.key[i] && secOf(i) <= c.to + 0.05) { b = i; break; } if (b < 0 || c.to - secOf(b) > 0.5) return null; }
+  return { a, b };
+}
+export async function copyExport(P, { onProgress, signal, fileOf }, got) {
+  const { file, info } = got, c = P.clips[0], t0 = performance.now(), ts = info.ts;
+  const secOf = i => (info.cts[i] - info.shift) / ts;
+  const { a, b } = got.cut;
+  const startS = secOf(a); let endS = 0; for (let i = a; i < b; i++) endS = Math.max(endS, secOf(i) + 1 / (info.count / info.duration));
+  const lay = [{ c: { ...c, from: startS, to: Math.min(c.to, endS), speed: 1 }, start: 0, end: Math.min(c.to, endS) - startS, xin: 0, xout: 0 }], T = lay[0].end;
+  const opfs = navigator.storage?.getDirectory && globalThis.FileSystemFileHandle?.prototype.createWritable, id = uid();
+  let writable = null, target;
+  if (opfs) { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); writable = await (await d.getFileHandle(id, { create: true })).createWritable(); target = new FileSystemWritableFileStreamTarget(writable); }
+  else { if (file.size > 400e6) throw new Error(L("هذا المتصفح يبني الملف في الذاكرة والملف كبير", "This browser builds the file in memory and the file is large")); target = new ArrayBufferTarget(); }
+  const acfg = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 }, aac = globalThis.AudioEncoder && (await AudioEncoder.isConfigSupported(acfg).catch(() => ({}))).supported;
+  const muxer = new Muxer({ target, video: { codec: /^avc/.test(info.codec) ? "avc" : "hevc", width: info.w, height: info.h }, audio: aac ? { codec: "aac", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
+  let fail = null; const aenc = aac ? new AudioEncoder({ output: (ch, m) => muxer.addAudioChunk(ch, m), error: e => { fail = e; } }) : null; aenc?.configure(acfg);
+  try {
+    const meta = { decoderConfig: { codec: info.codec, description: info.cfg.description, codedWidth: info.w, codedHeight: info.h } }, dts0 = info.dts[a];
+    for (let i = a; i < b;) {
+      if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
+      let j = i, end = info.off[i] + info.sizes[i]; while (j + 1 < b && info.off[j + 1] === end && j - i < 63 && end - info.off[i] < 32e6) { j++; end += info.sizes[j]; }
+      const buf = new Uint8Array(await file.slice(info.off[i], end).arrayBuffer());
+      for (let k = i, p = 0; k <= j; k++) {
+        const dts = (info.cts[k] - dts0) * 1e6 / ts, off = (info.cts[k] - info.dts[k]) * 1e6 / ts, dur = (k + 1 < info.count ? info.dts[k + 1] - info.dts[k] : info.dts[k] - info.dts[k - 1]) * 1e6 / ts;
+        muxer.addVideoChunkRaw(buf.slice(p, p + info.sizes[k]), info.key[k] ? "key" : "delta", Math.round(dts), Math.round(dur), k === i && i === a ? meta : undefined, Math.round(off)); p += info.sizes[k];
+      }
+      i = j + 1; if (i % 50 < 2) onProgress?.(0.6 * (i - a) / (b - a), 0);
+    }
+    if (aenc) for (let w0 = 0; w0 < T; w0 += 20) {
+      if (signal?.aborted) throw new DOMException("cancelled", "AbortError"); if (fail) throw fail;
+      const w1 = Math.min(T, w0 + 20), mix = await mixWindow(P, lay, w0, w1, fileOf), n = mix[0].length;
+      for (let p = 0; p < n; p += 48000) { const len = Math.min(48000, n - p), part = new Float32Array(len * 2); part.set(mix[0].subarray(p, p + len), 0); part.set(mix[1].subarray(p, p + len), len); aenc.encode(new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: len, numberOfChannels: 2, timestamp: Math.round((w0 + p / 48000) * 1e6), data: part })); }
+      while (aenc.encodeQueueSize > 20) await new Promise(r => setTimeout(r, 4));
+      onProgress?.(0.6 + 0.39 * w1 / T, 0);
+    }
+    await aenc?.flush(); muxer.finalize();
+    let size = 0;
+    if (writable) { await writable.close(); writable = null; size = (await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("media")).getFileHandle(id)).getFile()).size; }
+    const item = { id, name: L("مونتاج", "Edit") + " " + new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-") + ".mp4", type: "video/mp4", added: Date.now(), cues: [], size, where: "opfs" };
+    if (target instanceof ArrayBufferTarget) { const blob = new Blob([target.buffer], { type: "video/mp4" }); item.size = blob.size; await store.save(item, new Response(blob).body); } else await store.put(item);
+    onProgress?.(1, 0);
+    const took = (performance.now() - t0) / 1000;
+    return { item, info: { copied: true, noAudio: !aenc, inMemory: !opfs, W: info.w, H: info.h, fps: +(info.count / info.duration).toFixed(2), codec: info.codec, audio: "mp4a.40.2", seconds: T, took, speedX: T / took, hdr: info.hdr, decoder: 0, seek: 0 } };
+  } catch (e) { try { aenc?.close(); } catch {} if (writable) { await writable.abort().catch(() => {}); (await navigator.storage.getDirectory().then(d => d.getDirectoryHandle("media"))).removeEntry(id).catch(() => {}); } throw e; }
+}
+
 export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, force }) {
   if (!P.clips.length) throw new Error(L("لا توجد مقاطع", "No clips"));
+  if (!force?.noCopy) { const got = await canCopy(P, fileOf).catch(() => null); if (got) return copyExport(P, { onProgress, signal, fileOf }, got); }
   if (!globalThis.VideoEncoder) throw new Error(L("المتصفح لا يدعم ترميز الفيديو (WebCodecs)", "This browser has no WebCodecs video encoder"));
   const lay = layout(P), T = total(P), infos = new Map(), files = new Map(), srcs = new Map(), stats = { decoder: 0, seek: 0, hdr: false };
   for (const c of P.clips) if (!infos.has(c.item)) { const f = await fileOf(c.item); files.set(c.item, f); const i = await openVideo(f).catch(() => null); infos.set(c.item, i); if (i?.hdr) stats.hdr = true; }
@@ -292,7 +357,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
     try {
       const r = await exportProject(P, { signal: exp.signal, cuesOf, fileOf: async k => store.file(byId.get(k) || await store.get(k)), onProgress: (p, left) => { prog.value = p; job.p = p; job.eta = left; eta.textContent = left ? `${L("المتبقي", "left")} ${fmt(left)}` : ""; paintTasks(); } });
       job.done = true; const f = await store.file(r.item), i = r.info;
-      outBox.replaceChildren(h("video", { src: URL.createObjectURL(f), controls: true, style: "width:100%;border-radius:12px" }), dim(`${i.W}×${i.H} · ${i.fps} fps · ${i.codec} / ${i.audio} · ${fmt(i.seconds)} → ${fmt(i.took)} (${i.speedX.toFixed(1)}×) · ${size(r.item.size)}`), i.noAudio ? h("p", { className: "bad" }, L("هذا الجهاز لا يرمّز الصوت: الملف بلا صوت", "This device cannot encode audio: the file has no sound")) : null, i.hdr ? h("p", { className: "bad" }, L("تنبيه: مصدر HDR حُوّل إلى SDR في هذا المسار", "Note: an HDR source was converted to SDR on this path")) : null, h("button", { onclick: () => download(f, r.item.name) }, L("تنزيل الملف", "Download file")), dim(L("محفوظ أيضًا في المكتبة. HDR لا يُحفظ في هذا المسار.", "Also saved in the library. HDR is not kept on this path.")));
+      outBox.replaceChildren(h("video", { src: URL.createObjectURL(f), controls: true, style: "width:100%;border-radius:12px" }), dim(`${i.W}×${i.H} · ${i.fps} fps · ${i.codec} / ${i.audio} · ${fmt(i.seconds)} → ${fmt(i.took)} (${i.speedX.toFixed(1)}×) · ${size(r.item.size)}`), i.copied ? h("p", { className: "ok" }, L("الصورة نُسخت كما هي دون إعادة ترميز (الدقة والمعدل وHDR محفوظة)", "The picture was copied as is, not re-encoded (size, frame rate and HDR kept)")) : null, i.noAudio ? h("p", { className: "bad" }, L("هذا الجهاز لا يرمّز الصوت: الملف بلا صوت", "This device cannot encode audio: the file has no sound")) : null, i.hdr ? h("p", { className: "bad" }, L("تنبيه: مصدر HDR حُوّل إلى SDR في هذا المسار", "Note: an HDR source was converted to SDR on this path")) : null, h("button", { onclick: () => download(f, r.item.name) }, L("تنزيل الملف", "Download file")), dim(L("محفوظ أيضًا في المكتبة. HDR لا يُحفظ في هذا المسار.", "Also saved in the library. HDR is not kept on this path.")));
     } catch (e) { job.error = e.name === "AbortError" ? t("cancelled") : String(e.message || e); outBox.replaceChildren(h("p", { className: "bad" }, job.error)); }
     expBtn.disabled = false; cancelBtn.hidden = true; prog.style.display = "none"; paintTasks();
   } }, L("تصدير MP4", "Export MP4")), cancelBtn = h("button", { hidden: true, onclick: () => exp?.abort() }, t("cancel"));

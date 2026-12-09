@@ -329,7 +329,12 @@ function toMono16k(chans) {
 // Speech model choice: Base is built into the site; Small (about 250 MB) is fetched from huggingface.co only when the user asks, and kept in the browser cache.
 const SMALL_URL = /whisper-small/;
 const asrModel = () => localStorage.getItem("pf.asrModel") === "small" ? { model: "whisper-small", remote: true } : {};
-const smallOk = () => { const mem = navigator.deviceMemory || 4, ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); return !ios && mem >= 4 && (navigator.hardwareConcurrency || 2) >= 4; };
+// Small is not refused by device type: it needs 4+ cores and, where the browser tells (Chrome), 4+ GB. Safari does not tell, so a trial flag is set while the model loads or runs;
+// if the page was killed meanwhile (out of memory) the flag is still there next time and Small is switched off for this device.
+const trial = { on: () => localStorage.setItem("pf.smallTrial", String(Date.now())), off: () => localStorage.removeItem("pf.smallTrial") };
+if (localStorage.getItem("pf.smallTrial")) { localStorage.setItem("pf.smallBad", "1"); localStorage.setItem("pf.asrModel", "base"); trial.off(); }
+const smallOk = () => !localStorage.getItem("pf.smallBad") && (navigator.deviceMemory || 4) >= 4 && (navigator.hardwareConcurrency || 2) >= 4;
+const isIos = () => /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 async function smallState() { try { const c = await caches.open("transformers-cache"); const keys = await c.keys(); return keys.filter(k => SMALL_URL.test(k.url)).length >= 2; } catch { return false; } }
 function modelsCard() {
   const state = h("p", { className: "dim" }), bar = h("progress", { max: 250e6, value: 0, style: "width:100%;display:none" }), pick = h("input", { type: "checkbox" });
@@ -337,17 +342,20 @@ function modelsCard() {
   const paint = async () => {
     const have = await smallState(), ok = smallOk();
     get.hidden = have; del.hidden = !have; get.disabled = !ok; pick.disabled = !have; pick.checked = have && localStorage.getItem("pf.asrModel") === "small";
-    state.textContent = have ? t("mdl_have") : ok ? t("mdl_note") : t("mdl_weak");
+    state.textContent = have ? t("mdl_have") : ok ? t("mdl_note") + (isIos() ? " " + t("mdl_ios") : "") : t("mdl_weak");
   };
   pick.onchange = () => { localStorage.setItem("pf.asrModel", pick.checked ? "small" : "base"); toast(t("done")); };
   get.onclick = async () => {
     if (!confirm(t("mdl_confirm"))) return;
-    get.disabled = true; bar.style.display = ""; navigator.storage?.persist?.();
+    const est = await navigator.storage?.estimate?.().catch(() => null);                // a browser cannot see free RAM, but it can see free storage: refuse before a half download
+    if (est && est.quota - est.usage < 450e6) return toast(t("mdl_space"));
+    get.disabled = true; bar.style.display = ""; navigator.storage?.persist?.(); trial.on();
     try {
       asrWorker ||= new Worker("asrworker.js", { type: "module" }); const w = asrWorker;
       await new Promise((ok, bad) => { w.onerror = e => bad(new Error(e.message || "worker")); w.onmessage = ({ data: m }) => { if (m.type === "bytes") bar.value = m.n; else if (m.type === "loaded") ok(); else if (m.type === "error") bad(new Error(m.message)); }; w.postMessage({ type: "load", id: 1, model: "whisper-small", remote: true, threads: 2 }); });
       localStorage.setItem("pf.asrModel", "small"); toast(t("done"));
     } catch (e) { toast(String(e.message || e).slice(0, 120)); }
+    trial.off(); asrWorker?.terminate(); asrWorker = null;   // the worker (and the model in it) is released; the file stays in the browser cache
     bar.style.display = "none"; get.disabled = false; paint();
   };
   del.onclick = async () => { const c = await caches.open("transformers-cache"); for (const k of await c.keys()) if (SMALL_URL.test(k.url)) await c.delete(k); localStorage.setItem("pf.asrModel", "base"); asrWorker?.terminate(); asrWorker = null; toast(t("done")); paint(); };
@@ -364,7 +372,7 @@ function asrCard(item, video) {
     btn.disabled = true;
     const id = "asr" + Date.now(), ctl = new AbortController(), job = { title: t("asr_job") + " · " + item.name, p: 0, abort: ctl };
     local.set(id, job); toast(t("working"));
-    let stage = "read";
+    let stage = "read"; const usesSmall = !!asrModel().model; if (usesSmall) trial.on();
     try {
       const { extract } = await import("./audio.js"), file = await store.file(item), total = video.duration || 0, STEP = 60, cues = [], t0 = performance.now();
       if (!(total > 0)) throw new Error(t("pick_range"));
@@ -397,7 +405,7 @@ function asrCard(item, video) {
     } catch (e) {
       const st = e.stage || stage; logError(st, e);
       job.error = e.name === "AbortError" ? t("cancelled") : `${t("fail_at")} «${t("stage_" + st)}»: ${String(e.message || e).slice(0, 140)}`; toast(job.error);
-    } finally { btn.disabled = false; paintTasks(); }
+    } finally { if (usesSmall) { trial.off(); asrWorker?.terminate(); asrWorker = null; } btn.disabled = false; paintTasks(); }   // Small is released when the job ends
   } }, t("asr_run"));
   return card(h("h2", {}, t("asr_title")), dim(t("asr_note")), h("div", { className: "row" }, lang, h("label", { className: "chk" }, toEn, " " + t("asr_to_en"))), h("div", { className: "row" }, btn));
 }
@@ -661,6 +669,16 @@ function pairBox() {
 }
 
 // ------------------------------------------------------------ settings and device report
+function tempBox(space) {
+  const out = h("p", { className: "dim" }), btn = h("button", {}, t("tmp_clean"));
+  btn.onclick = async () => {
+    const o = await store.orphans(); if (!o.files.length) return (out.textContent = t("tmp_none"));
+    out.textContent = `${o.files.length} · ${size(o.bytes)}`;
+    if (!confirm(t("tmp_confirm").replace("{n}", o.files.length).replace("{s}", size(o.bytes)))) return;
+    await store.purgeOrphans(o.files); out.textContent = t("done"); store.room().then(r => { if (r) space.textContent = `${t("used")} ${size(r.used)} / ${size(r.quota)}`; });
+  };
+  return h("div", {}, h("div", { className: "row" }, btn), out);
+}
 async function settings() {
   const theme = h("select", { value: "", onchange: e => { localStorage.setItem("pf.theme", e.target.value); location.reload(); } },
     ...["system", "dark", "light"].map(v => h("option", { value: v }, t("theme_" + v))));
@@ -680,7 +698,7 @@ async function settings() {
     card(h("div", { className: "row" }, h("span", { className: "grow" }, t("theme")), theme), h("div", { className: "row" }, h("span", { className: "grow" }, t("language")), language)),
     bridge.there ? card(h("h2", {}, t("pc_engine")), bridge.paired ? h("p", { className: "ok" }, t("badge_pc")) : pairBox()) : null,
     modelsCard(),
-    card(h("h2", {}, t("storage")), space, dim(t("storage_note"))),
+    card(h("h2", {}, t("storage")), space, dim(t("storage_note")), tempBox(space)),
     card(h("h2", {}, t("device")), report,
       h("button", { onclick: async () => {
         check.textContent = t("working");

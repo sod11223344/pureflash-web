@@ -72,3 +72,18 @@ export async function remove(item) {
   else await tx("blobs", "readwrite", s => s.delete(item.id));
   await tx("items", "readwrite", s => s.delete(item.id));
 }
+
+// Leftovers in the media folder: files of failed or cancelled imports/exports that no library item (and no unfinished download) points to.
+export async function orphans() {
+  const d = await opfsDir(); if (!d) return { files: [], bytes: 0 };
+  const items = await list(), keep = new Set();
+  for (const i of items) { keep.add(i.id); if (i.where === "parts") for (let k = 0; k < i.pieces; k++) keep.add(`${i.id}.${k}`); }
+  let jobs = []; try { jobs = Object.values(JSON.parse(localStorage.getItem("pf.dl") || "{}")); if (Array.isArray(JSON.parse(localStorage.getItem("pf.dl") || "[]"))) jobs = JSON.parse(localStorage.getItem("pf.dl") || "[]"); } catch {}
+  const live = new Set(jobs.map(j => j && j.id).filter(Boolean)), files = []; let bytes = 0;
+  for await (const [name, h] of d.entries()) {
+    if (keep.has(name) || live.has(name.split(".")[0])) continue;
+    const f = await h.getFile().catch(() => null); files.push(name); bytes += f ? f.size : 0;
+  }
+  return { files, bytes };
+}
+export async function purgeOrphans(files) { const d = await opfsDir(); for (const n of files) await d?.removeEntry(n).catch(() => {}); }
