@@ -326,6 +326,35 @@ function toMono16k(chans) {
   for (let i = 0; i < n; i++) { let s = 0; for (const c of chans) s += c[3 * i] + c[3 * i + 1] + c[3 * i + 2]; out[i] = s / (3 * chans.length); }
   return out;
 }
+// Speech model choice: Base is built into the site; Small (about 250 MB) is fetched from huggingface.co only when the user asks, and kept in the browser cache.
+const SMALL_URL = /whisper-small/;
+const asrModel = () => localStorage.getItem("pf.asrModel") === "small" ? { model: "whisper-small", remote: true } : {};
+const smallOk = () => { const mem = navigator.deviceMemory || 4, ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); return !ios && mem >= 4 && (navigator.hardwareConcurrency || 2) >= 4; };
+async function smallState() { try { const c = await caches.open("transformers-cache"); const keys = await c.keys(); return keys.filter(k => SMALL_URL.test(k.url)).length >= 2; } catch { return false; } }
+function modelsCard() {
+  const state = h("p", { className: "dim" }), bar = h("progress", { max: 250e6, value: 0, style: "width:100%;display:none" }), pick = h("input", { type: "checkbox" });
+  const get = h("button", { className: "primary" }, t("mdl_get")), del = h("button", {}, t("mdl_del"));
+  const paint = async () => {
+    const have = await smallState(), ok = smallOk();
+    get.hidden = have; del.hidden = !have; get.disabled = !ok; pick.disabled = !have; pick.checked = have && localStorage.getItem("pf.asrModel") === "small";
+    state.textContent = have ? t("mdl_have") : ok ? t("mdl_note") : t("mdl_weak");
+  };
+  pick.onchange = () => { localStorage.setItem("pf.asrModel", pick.checked ? "small" : "base"); toast(t("done")); };
+  get.onclick = async () => {
+    if (!confirm(t("mdl_confirm"))) return;
+    get.disabled = true; bar.style.display = ""; navigator.storage?.persist?.();
+    try {
+      asrWorker ||= new Worker("asrworker.js", { type: "module" }); const w = asrWorker;
+      await new Promise((ok, bad) => { w.onerror = e => bad(new Error(e.message || "worker")); w.onmessage = ({ data: m }) => { if (m.type === "bytes") bar.value = m.n; else if (m.type === "loaded") ok(); else if (m.type === "error") bad(new Error(m.message)); }; w.postMessage({ type: "load", id: 1, model: "whisper-small", remote: true, threads: 2 }); });
+      localStorage.setItem("pf.asrModel", "small"); toast(t("done"));
+    } catch (e) { toast(String(e.message || e).slice(0, 120)); }
+    bar.style.display = "none"; get.disabled = false; paint();
+  };
+  del.onclick = async () => { const c = await caches.open("transformers-cache"); for (const k of await c.keys()) if (SMALL_URL.test(k.url)) await c.delete(k); localStorage.setItem("pf.asrModel", "base"); asrWorker?.terminate(); asrWorker = null; toast(t("done")); paint(); };
+  paint();
+  return card(h("h2", {}, t("mdl_title")), dim(t("mdl_base")), state, bar, h("div", { className: "row" }, get, del), h("label", { className: "chk" }, pick, " " + t("mdl_use")));
+}
+
 function asrCard(item, video) {
   const langs = [["ar", "العربية"], ["en", "English"], ["fr", "Français"], ["es", "Español"], ["de", "Deutsch"], ["it", "Italiano"], ["tr", "Türkçe"], ["ru", "Русский"], ["ja", "日本語"], ["zh", "中文"]];
   const lang = h("select", {}, h("option", { value: "" }, t("auto")), ...langs.map(([v, l]) => h("option", { value: v }, l)));
@@ -355,7 +384,7 @@ function asrCard(item, video) {
             else if (m.type === "done") ok(m);
             else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
           };
-          w.postMessage({ type: "asr", id, audio, offset: at, lang: lang.value || null, task: toEn.checked ? "translate" : "transcribe" }, [audio.buffer]);
+          w.postMessage({ type: "asr", id, audio, offset: at, lang: lang.value || null, task: toEn.checked ? "translate" : "transcribe", ...asrModel() }, [audio.buffer]);
         });
         cues.push(...res.cues);
         job.p = Math.min(1, (at + STEP) / total); job.stage = "process";
@@ -650,6 +679,7 @@ async function settings() {
   return [h("h1", {}, t("settings")),
     card(h("div", { className: "row" }, h("span", { className: "grow" }, t("theme")), theme), h("div", { className: "row" }, h("span", { className: "grow" }, t("language")), language)),
     bridge.there ? card(h("h2", {}, t("pc_engine")), bridge.paired ? h("p", { className: "ok" }, t("badge_pc")) : pairBox()) : null,
+    modelsCard(),
     card(h("h2", {}, t("storage")), space, dim(t("storage_note"))),
     card(h("h2", {}, t("device")), report,
       h("button", { onclick: async () => {
@@ -704,36 +734,42 @@ function diagCard() {
       } }, t("refresh_app"))));
 }
 
-// music removal for one editor clip: the range is cut into 60 s pieces with 2 s margins (cropped afterwards), run on the GPU/WASM engine, and kept as a library sound
+// music removal for one editor clip: the range is cut into 90 s pieces with 1 s margins (cropped afterwards), run on the GPU/WASM engine, and kept as a library sound
 async function runClean(it, c) {
   const ai = await import("./ai.js"), { extract } = await import("./audio.js"), file = await store.file(it), ep = navigator.gpu ? "webgpu" : "wasm";
   const id = "clean" + Date.now(), ctl = new AbortController(), job = { title: t("job_separate") + " · " + it.name, p: 0, abort: ctl };
   local.set(id, job); paintTasks();
-  const PIECE = 60, M = 2, parts = [[], []]; let n = 0;
+  const PIECE = 90, M = 1, total = Math.max(1, Math.round((c.to - c.from) * 48000)), t0 = performance.now();
   try {
     while (workers.length < 1) workers.push(new Worker("aiworker.js", { type: "module" }));
     const w = workers[0];
     ctl.signal.addEventListener("abort", () => w.postMessage({ type: "cancel" }));
-    for (let a = c.from; a < c.to - 0.01; a += PIECE) {
+    // the WAV is written while it is produced (header first, then 16-bit pieces): a film-length result never sits in memory
+    const hdr = new DataView(new ArrayBuffer(44)), put = (o, s) => [...s].forEach((ch, i) => hdr.setUint8(o + i, ch.charCodeAt(0)));
+    put(0, "RIFF"); hdr.setUint32(4, 36 + total * 4, true); put(8, "WAVEfmt "); hdr.setUint32(16, 16, true); hdr.setUint16(20, 1, true); hdr.setUint16(22, 2, true); hdr.setUint32(24, 48000, true); hdr.setUint32(28, 192000, true); hdr.setUint16(32, 4, true); hdr.setUint16(34, 16, true); put(36, "data"); hdr.setUint32(40, total * 4, true);
+    let a = c.from, written = 0, started = false;
+    const body = new ReadableStream({ async pull(ctrl) {
+      if (ctl.signal.aborted) throw new DOMException("cancelled", "AbortError");
+      if (!started) { started = true; ctrl.enqueue(new Uint8Array(hdr.buffer)); return; }
+      if (written >= total) return ctrl.close();
       const b = Math.min(c.to, a + PIECE), s0 = Math.max(0, a - M), got = await extract(file, s0, b + M - s0);
       const chans = got.channels.length > 1 ? got.channels : [got.channels[0], got.channels[0].slice()];
       const res = await new Promise((ok, bad) => {
         w.onerror = e => bad(new Error(e.message || "worker"));
         w.onmessage = ({ data: m }) => {
           if (m.type === "log") log(m.stage, m.message, m.data);
-          else if (m.type === "progress") { job.p = ((a - c.from) + m.p * (b - a)) / (c.to - c.from); paintTasks(); }
+          else if (m.type === "progress") { job.p = Math.min(0.99, (written / total) + m.p * (b - a) * 48000 / total); const el = (performance.now() - t0) / 1000; job.eta = el / Math.max(job.p, 0.01) * (1 - job.p); paintTasks(); }
           else if (m.type === "done") ok(m);
           else if (m.type === "error") bad(new Error(m.message));
         };
         w.postMessage({ type: "run", ep, channels: chans }, chans.map(x => x.buffer));
       });
-      const off = Math.round((a - s0) * 48000), len = Math.round((b - a) * 48000);
-      res.channels.slice(0, 2).forEach((ch, k) => parts[k].push(ch.slice(off, off + len)));
-      n += len;
-    }
-    const out = parts.map(list => { const x = new Float32Array(n); let o = 0; for (const p of list) { x.set(p, o); o += p.length; } return x; });
-    const blob = ai.wav(out), it2 = { id: crypto.randomUUID(), name: base(it.name) + " (no music).wav", type: "audio/wav", added: Date.now(), cues: [], size: blob.size };
-    await store.save(it2, new Response(blob).body);
+      const off = Math.round((a - s0) * 48000), len = Math.min(total - written, Math.round((b - a) * 48000)), out = new Int16Array(len * 2);
+      for (let i = 0; i < len; i++) for (let k = 0; k < 2; k++) out[i * 2 + k] = Math.max(-1, Math.min(1, res.channels[Math.min(k, res.channels.length - 1)][off + i] || 0)) * 32767;
+      ctrl.enqueue(new Uint8Array(out.buffer)); written += len; a = b;
+    } });
+    const it2 = { id: crypto.randomUUID(), name: base(it.name) + " (no music).wav", type: "audio/wav", added: Date.now(), cues: [] };
+    await store.save(it2, body, null, ctl.signal);
     c.clean = { id: it2.id, from: c.from, to: c.to }; job.done = true;
   } catch (e) { job.error = e.name === "AbortError" ? t("cancelled") : String(e.message || e); throw e; }
   finally { paintTasks(); }
@@ -782,9 +818,19 @@ addEventListener("dragover", e => e.preventDefault());
 addEventListener("drop", e => e.preventDefault());
 setTimeout(() => $("#strike")?.remove(), 1500);
 if ("serviceWorker" in navigator && isSecureContext) {
-  // a new version of the app replaces the old one at once: reload one time when the new worker takes over
+  // a new version replaces the old one at once; if something is running (a job or an export) a button waits for the user instead of reloading under it
   const had = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && !sessionStorage.getItem("pf.reloaded")) { sessionStorage.setItem("pf.reloaded", "1"); location.reload(); } });
+  const reloadNow = () => { const last = +sessionStorage.getItem("pf.rl") || 0; if (Date.now() - last < 60000) return; sessionStorage.setItem("pf.rl", String(Date.now())); location.reload(); };
+  const busy = () => [...local.values()].some(j => !j.done && !j.error);
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!had) return;
+    if (!busy()) return reloadNow();
+    const bar = h("div", { className: "card", style: "position:fixed;inset:auto 12px 76px 12px;z-index:50;display:flex;gap:8px;align-items:center" }, h("span", { className: "grow" }, t("update_ready")), h("button", { className: "primary", onclick: () => { sessionStorage.removeItem("pf.rl"); reloadNow(); } }, t("update_now")));
+    document.body.append(bar);
+  });
+  const recheck = () => navigator.serviceWorker.getRegistration().then(r => r?.update()).catch(() => {});
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") recheck(); });
+  setInterval(recheck, 10 * 60 * 1000);
   navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(e => log("page", "service worker " + (e && e.message)));
 }
 const first = hello();

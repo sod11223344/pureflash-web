@@ -18,16 +18,15 @@ self.fetch = async (input, init) => {
   return realFetch(input, init);
 };
 
-let asr = null, pending = null;
 const say = m => postMessage(m);
-
-async function load(threads) {
+const asrs = {};   // model name -> pipeline (Base stays loaded when Small is used and the other way round)
+async function load(threads, name = "whisper-base", remote = false) {
   const ort = await setupOrt(threads);
   const { pipeline, env } = await import("./vendor/whisper/transformers.web.min.js");
-  env.allowLocalModels = true; env.allowRemoteModels = false; env.useBrowserCache = false;
+  env.allowLocalModels = !remote; env.allowRemoteModels = !!remote; env.useBrowserCache = !!remote;   // Small comes from huggingface.co on request and is kept in the browser cache
   env.localModelPath = new URL("models/whisper/", location.href).href;
   const seen = {};
-  return pipeline("automatic-speech-recognition", "whisper-base", {
+  return pipeline("automatic-speech-recognition", remote ? "Xenova/" + name : name, {
     device: "wasm", dtype: { encoder_model: "q8", decoder_model_merged: "q8" },
     progress_callback: p => { if (p.status === "progress" && p.file) { seen[p.file] = p.loaded; say({ type: "bytes", n: Object.values(seen).reduce((a, b) => a + b, 0) }); } },
   });
@@ -75,9 +74,16 @@ addEventListener("message", async ({ data }) => {
     } catch (e) { say({ type: "error", id: data.id, stage: "model", message: String(e && e.message || e).slice(0, 200) }); }
     return;
   }
+  if (data.type === "load") {                                  // download (or open from the browser cache) a speech model without transcribing
+    try { const name = data.model; if (!asrs[name]) asrs[name] ||= await (asrs[name + "?"] ||= load(data.threads, name, !!data.remote)); say({ type: "loaded", id: data.id }); }
+    catch (e) { say({ type: "error", id: data.id, stage: "model", message: String(e && e.message || e).slice(0, 200) }); }
+    return;
+  }
   if (data.type !== "asr") return;
   try {
-    if (!asr) { say({ type: "stage", stage: "model" }); asr ||= await (pending ||= load(data.threads)); }
+    const name = data.model || "whisper-base";
+    if (!asrs[name]) { say({ type: "stage", stage: "model" }); asrs[name] ||= await (asrs[name + "?"] ||= load(data.threads, name, !!data.remote)); }
+    const asr = asrs[name];
     say({ type: "stage", stage: "process" });
     const opt = { return_timestamps: true, chunk_length_s: 30, stride_length_s: 5, task: data.task === "translate" ? "translate" : "transcribe", no_repeat_ngram_size: 4 };
     if (data.lang) opt.language = data.lang;

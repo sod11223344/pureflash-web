@@ -163,6 +163,7 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
       for (const [k, s] of srcs) if (!lay.find(o => o.c.id === k && o.end > t)) { s.release(); srcs.delete(k); }   // done with this clip
     }
     for (const s of srcs.values()) stats[s.kind]++; for (const [, s] of srcs) s.release();
+    for (const i of infos.values()) if (i?.hdr) stats.hdr = true;
     await venc.flush();
     if (aenc) for (let w0 = 0; w0 < T; w0 += 20) {
       if (signal?.aborted) throw new DOMException("cancelled", "AbortError");

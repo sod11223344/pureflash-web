@@ -2,7 +2,7 @@
 import { stft, istft, BINS } from "./stft.js";
 import { log, StageError } from "./log.js";
 
-export const WINDOW = 4 * 48000, HOP = WINDOW / 2;            // 4 s windows, half overlapping
+export const WINDOW = 4 * 48000, HOP = WINDOW * 3 / 4;        // 4 s windows, a quarter overlapping (measured: 4.5x instead of 2.9x on 50 s, SI-SDR 10.3 vs 10.0 dB)
 const MODEL = "bandit_core_gpu";                              // folded graph, explicit Split sizes (WebGPU needs this)
 
 async function bytes(name, onBytes) {

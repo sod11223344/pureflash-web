@@ -81,6 +81,7 @@ export class VideoSource {
     for (;;) {
       if (this.err) throw this.err;
       while (this.q.length >= 2 && this.q[1].timestamp <= us) this.q.shift().close();
+      if (this.q.length && !this.hdrChecked) { this.hdrChecked = true; const tr = this.q[0].colorSpace && this.q[0].colorSpace.transfer; this.i.hdr = this.i.hdr || tr === "pq" || tr === "hlg"; }
       if (this.q.length >= 2 || (this.done && this.q.length)) return { img: this.q[0], dw: this.i.dw, dh: this.i.dh, rot: this.i.rot };
       if (this.q.length < 8 && this.dec.decodeQueueSize < 24 && this.di < this.i.count) await this.feed(); else await sleep(2);
       if (performance.now() - t0 > 20000) throw new Error("decoder stalled");

@@ -7,7 +7,7 @@
 //  - the target must be a public https host name: no credentials, no IP literals, no odd ports, no private/internal names, redirects re-checked, max 3
 //  - media only (video/audio), at most 16 MB per call, no platform hosts
 const PLATFORMS = /(^|\.)(youtube\.com|youtu\.be|googlevideo\.com|tiktok\.com|tiktokcdn\.com|instagram\.com|cdninstagram\.com|fbcdn\.net|x\.com|twitter\.com|twimg\.com|facebook\.com|fb\.watch)$/i;
-const MAXBYTES = 16 * 1048576, BITS = 12, LIMIT = { info: 20, media: 90 };
+const MAXBYTES = 16 * 1048576, BITS = 12, LIMIT = { info: 20, media: 90 }, BUSY = 400, DAILY = 30000;   // BUSY: requests/minute seen by this data centre before the proof gets harder; DAILY: hard stop per data centre per day (free plan: 100k/day for the whole account)
 const json = (o, s = 200, h = {}) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json", "cache-control": "no-store", ...h } });
 const meta = (html, key) => { const m = new RegExp(`<meta[^>]+(?:property|name)=["']${key}["'][^>]*content=["']([^"']*)["']`, "i").exec(html) || new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${key}["']`, "i").exec(html); return m ? m[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&#x27;|&#039;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">") : ""; };
 
@@ -21,10 +21,14 @@ function safeTarget(raw, selfHost) {
 }
 async function sha(s) { return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))); }
 const zeroBits = (d, n) => { let i = 0; for (; n >= 8; n -= 8) if (d[i++] !== 0) return false; return n === 0 || (d[i] >> (8 - n)) === 0; };
-async function powOk(req, path, target) {
+async function powOk(req, path, target, bits) {
   const [ts, nonce] = (req.headers.get("x-pf-pow") || "").split(".");
   if (!ts || !nonce || nonce.length > 20 || Math.abs(Date.now() - +ts) > 120000) return false;
-  return zeroBits(await sha(`${ts}|${path}|${target}|${nonce}`), BITS);
+  return zeroBits(await sha(`${ts}|${path}|${target}|${nonce}`), bits);
+}
+async function tick(name, ttl) {
+  const key = new Request(`https://rl.invalid/${name}`), c = caches.default, hit = await c.match(key), n = (hit ? +(await hit.text()) : 0) + 1;
+  await c.put(key, new Response(String(n), { headers: { "cache-control": "max-age=" + ttl } })); return n;
 }
 async function limited(req, kind) {
   const ip = req.headers.get("cf-connecting-ip") || "unknown", key = new Request(`https://rl.invalid/${kind}/${ip}/${Math.floor(Date.now() / 60000)}`);
@@ -54,7 +58,10 @@ export default {
     if (!kind) return json({ error: "not found" }, 404);
     const target = u.searchParams.get("url") || "";
     if (target.length > 2000) return json({ error: "bad url" }, 400);
-    if (!(await powOk(req, u.pathname, target))) return json({ error: "proof of work required" }, 403, { "x-pf-bits": String(BITS) });
+    const day = new Date().toISOString().slice(0, 10), minute = Math.floor(Date.now() / 60000);
+    if (await tick("day/" + day, 90000) > DAILY) return json({ error: "daily budget reached, try tomorrow" }, 503, { "retry-after": "3600" });
+    const busy = (await tick("min/" + minute, 70)) > BUSY, bits = busy ? BITS + 4 : BITS;   // under a flood every request costs 16x more work
+    if (!(await powOk(req, u.pathname, target, bits))) return json({ error: "proof of work required" }, 403, { "x-pf-bits": String(bits) });
     if (await limited(req, kind)) return json({ error: "rate limit" }, 429, { "retry-after": "60" });
     const x = safeTarget(target, u.hostname); if (!x) return json({ error: "bad url" }, 400);
     if (kind === "info") {

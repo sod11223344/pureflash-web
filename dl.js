@@ -67,15 +67,19 @@ async function viaWorker(url) {
 const guessType = u => /\.(mp3|m4a|aac|wav|flac|ogg|opus)(\?|$)/i.test(u) ? "audio/mp4" : "video/mp4";
 
 // Proof of work for the site's worker: 12 leading zero bits of SHA-256(ts|path|url|nonce). A browser needs ~0.1-0.4 s; a bulk script pays it per request.
-async function pow(path, target) {
+async function pow(path, target, bits = 12) {
   const ts = Date.now(), enc = new TextEncoder();
   for (let n = 0; ; n++) {
     const d = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(`${ts}|${path}|${target}|${n}`)));
-    if (d[0] === 0 && (d[1] >> 4) === 0) return `${ts}.${n}`;
+    let ok = true; for (let i = 0, k = bits; k > 0 && ok; i++, k -= 8) ok = k >= 8 ? d[i] === 0 : (d[i] >> (8 - k)) === 0;
+    if (ok) return `${ts}.${n}`;
   }
 }
 async function api(path, target, headers = {}) {
-  return fetch(`${path}?url=${encodeURIComponent(target)}`, { headers: { ...headers, "x-pf-pow": await pow(path, target) } });
+  let r = await fetch(`${path}?url=${encodeURIComponent(target)}`, { headers: { ...headers, "x-pf-pow": await pow(path, target) } });
+  const bits = +r.headers.get("x-pf-bits");
+  if (r.status === 403 && bits > 12) r = await fetch(`${path}?url=${encodeURIComponent(target)}`, { headers: { ...headers, "x-pf-pow": await pow(path, target, bits) } });   // the worker is busy: it asked for more work
+  return r;
 }
 
 // ---------------------------------------------------------------- jobs (state survives a reload: the pieces are on disk)

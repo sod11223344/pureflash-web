@@ -8,6 +8,7 @@ const RATE = 48000, WHOLE_LIMIT = 120 * 2 ** 20;
 const ar = lang() === "ar";
 const say = (a, e) => (ar ? a : e);
 export const fourcc = (d, o) => String.fromCharCode(d.getUint8(o), d.getUint8(o + 1), d.getUint8(o + 2), d.getUint8(o + 3));
+const CHN = { 0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 8, 11: 7, 12: 8, 14: 8 };   // AAC channelConfiguration -> channel count
 const RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
 export async function view(file, pos, len) {
@@ -141,6 +142,26 @@ async function decodeBuffer(bytes) {
   return await new Promise((ok, bad) => { const p = ctx.decodeAudioData(bytes, ok, bad); if (p && p.catch) p.catch(bad); });
 }
 
+// 3..8 channels (Web Audio order: L R C LFE SL SR BL BR; quad: L R SL SR) -> stereo, keeping the centre (where film dialogue lives) and the surrounds
+export function downmix(ch) {
+  if (ch.length <= 2) return ch;
+  const n = ch[0].length, L = new Float32Array(n), R = new Float32Array(n), k = Math.SQRT1_2;
+  const quad = ch.length === 4;
+  for (let i = 0; i < n; i++) {
+    let l = ch[0][i], r = ch[1][i];
+    if (quad) { l += k * ch[2][i]; r += k * ch[3][i]; }
+    else {
+      if (ch[2]) { l += k * ch[2][i]; r += k * ch[2][i]; }
+      if (ch[4]) l += k * ch[4][i]; if (ch[5]) r += k * ch[5][i];
+      if (ch[6]) l += 0.5 * ch[6][i]; if (ch[7]) r += 0.5 * ch[7][i];
+    }
+    L[i] = l; R[i] = r;
+  }
+  let pk = 0; for (let i = 0; i < n; i++) pk = Math.max(pk, Math.abs(L[i]), Math.abs(R[i]));
+  if (pk > 1) { const g = 1 / pk; for (let i = 0; i < n; i++) { L[i] *= g; R[i] *= g; } }
+  return [L, R];
+}
+
 // planar Float32 at `rate` -> 48 kHz (browser resampler)
 async function to48k(chans, rate) {
   if (rate === RATE) return chans;
@@ -154,7 +175,7 @@ async function to48k(chans, rate) {
 
 async function viaWebCodecs(frames, trk) {
   if (typeof AudioDecoder === "undefined") throw new Error("WebCodecs AudioDecoder not available");
-  const cfg = { codec: "mp4a.40." + (trk.cfg.ot || 2), sampleRate: RATES[trk.cfg.fi] || trk.rate, numberOfChannels: trk.cfg.ch, description: trk.asc };
+  const cfg = { codec: "mp4a.40." + (trk.cfg.ot || 2), sampleRate: RATES[trk.cfg.fi] || trk.rate, numberOfChannels: CHN[trk.cfg.ch] || 2, description: trk.asc };
   const sup = await AudioDecoder.isConfigSupported(cfg);
   if (!sup.supported) throw new Error("AudioDecoder config not supported");
   const planes = []; let err = null, rate = cfg.sampleRate;
@@ -172,7 +193,7 @@ async function viaWebCodecs(frames, trk) {
 async function fromAac(file, trk, startS, durS, info) {
   const cfg = trk.cfg;
   if (!cfg || !trk.asc) throw new StageError("container", say("لا يوجد وصف ترميز AAC في الملف", "No AAC configuration in the file"));
-  if (!cfg.ch || cfg.ch > 6) throw new StageError("container", say("إعداد قنوات AAC غير مدعوم", "Unsupported AAC channel layout"));
+  if (!(cfg.ch in CHN)) throw new StageError("container", say("إعداد قنوات AAC غير مدعوم", "Unsupported AAC channel layout") + " (" + cfg.ch + ")");
   const { i, dts } = sampleAt(trk, startS * trk.timescale), end = sampleAt(trk, (startS + durS) * trk.timescale).i;
   const i0 = Math.max(0, i - 2), i1 = Math.min(trk.count, end + 2);
   const i0dts = dtsOf(trk, i0);
@@ -187,10 +208,10 @@ async function fromAac(file, trk, startS, durS, info) {
   const total = frames.reduce((s, f) => s + f.length + 7, 0), all = new Uint8Array(total);
   let p = 0; for (const f of frames) { all.set(adts(cfg, f.length), p); p += 7; all.set(f, p); p += f.length; }
   let chans, tier = "adts";
-  try { const ab = await decodeBuffer(all.buffer.slice(0)); chans = Array.from({ length: Math.min(2, ab.numberOfChannels) }, (_, c) => ab.getChannelData(c)); }
+  try { if (cfg.ch > 7) throw new Error("channel layout is not ADTS-coded"); const ab = await decodeBuffer(all.buffer.slice(0)); chans = downmix(Array.from({ length: ab.numberOfChannels }, (_, c) => ab.getChannelData(c))); }
   catch (e) {
     log("decode", "ADTS decodeAudioData failed", `${e && e.name}: ${e && e.message}`);
-    try { chans = await viaWebCodecs(frames, trk); tier = "webcodecs"; chans = chans.slice(0, 2); }
+    try { chans = await viaWebCodecs(frames, trk); tier = "webcodecs"; chans = downmix(chans); }
     catch (e2) { log("decode", "WebCodecs failed", `${e2 && e2.name}: ${e2 && e2.message}`); throw new StageError("decode", say("المتصفح لم يستطع فك ترميز مسار AAC", "The browser could not decode the AAC track"), e2); }
   }
   info.tier = tier;
@@ -232,7 +253,7 @@ async function whole(file, startS, durS, info) {
   catch (e) { throw new StageError("decode", say("المتصفح لم يستطع فك ترميز صوت هذا الملف", "The browser could not decode this file's sound"), e); }
   info.tier = "whole";
   const from = Math.floor(startS * RATE), to = Math.min(ab.length, from + Math.round(durS * RATE));
-  return Array.from({ length: Math.min(2, ab.numberOfChannels) }, (_, c) => ab.getChannelData(c).slice(from, to));
+  return downmix(Array.from({ length: ab.numberOfChannels }, (_, c) => ab.getChannelData(c))).map(c => c.slice(from, to));
 }
 
 // -> { channels: Float32Array[] at 48 kHz, info }

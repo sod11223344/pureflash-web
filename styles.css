@@ -58,3 +58,6 @@ bdi,.ltr{direction:ltr;unicode-bidi:isolate}
 }
 @media (max-width:520px){.cue{grid-template-columns:1fr 1fr 44px}.cue textarea{grid-column:1/-1;grid-row:2}}
 @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;animation-delay:0s!important}}
+/* touch: no 300 ms delay or double-tap zoom on controls, no grey flash, a thumb-sized timeline */
+button,select,input,a,.card{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+@media (pointer:coarse){button,select,input[type=number]{min-height:48px}input[type=range]{min-height:40px}}
