@@ -1,5 +1,6 @@
 import * as store from "./store.js";
 import * as dl from "./dl.js";
+import { editorPage } from "./editor.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
 import { probe, checkSTFT } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
@@ -703,9 +704,44 @@ function diagCard() {
       } }, t("refresh_app"))));
 }
 
+// music removal for one editor clip: the range is cut into 60 s pieces with 2 s margins (cropped afterwards), run on the GPU/WASM engine, and kept as a library sound
+async function runClean(it, c) {
+  const ai = await import("./ai.js"), { extract } = await import("./audio.js"), file = await store.file(it), ep = navigator.gpu ? "webgpu" : "wasm";
+  const id = "clean" + Date.now(), ctl = new AbortController(), job = { title: t("job_separate") + " · " + it.name, p: 0, abort: ctl };
+  local.set(id, job); paintTasks();
+  const PIECE = 60, M = 2, parts = [[], []]; let n = 0;
+  try {
+    while (workers.length < 1) workers.push(new Worker("aiworker.js", { type: "module" }));
+    const w = workers[0];
+    ctl.signal.addEventListener("abort", () => w.postMessage({ type: "cancel" }));
+    for (let a = c.from; a < c.to - 0.01; a += PIECE) {
+      const b = Math.min(c.to, a + PIECE), s0 = Math.max(0, a - M), got = await extract(file, s0, b + M - s0);
+      const chans = got.channels.length > 1 ? got.channels : [got.channels[0], got.channels[0].slice()];
+      const res = await new Promise((ok, bad) => {
+        w.onerror = e => bad(new Error(e.message || "worker"));
+        w.onmessage = ({ data: m }) => {
+          if (m.type === "log") log(m.stage, m.message, m.data);
+          else if (m.type === "progress") { job.p = ((a - c.from) + m.p * (b - a)) / (c.to - c.from); paintTasks(); }
+          else if (m.type === "done") ok(m);
+          else if (m.type === "error") bad(new Error(m.message));
+        };
+        w.postMessage({ type: "run", ep, channels: chans }, chans.map(x => x.buffer));
+      });
+      const off = Math.round((a - s0) * 48000), len = Math.round((b - a) * 48000);
+      res.channels.slice(0, 2).forEach((ch, k) => parts[k].push(ch.slice(off, off + len)));
+      n += len;
+    }
+    const out = parts.map(list => { const x = new Float32Array(n); let o = 0; for (const p of list) { x.set(p, o); o += p.length; } return x; });
+    const blob = ai.wav(out), it2 = { id: crypto.randomUUID(), name: base(it.name) + " (no music).wav", type: "audio/wav", added: Date.now(), cues: [], size: blob.size };
+    await store.save(it2, new Response(blob).body);
+    c.clean = { id: it2.id, from: c.from, to: c.to }; job.done = true;
+  } catch (e) { job.error = e.name === "AbortError" ? t("cancelled") : String(e.message || e); throw e; }
+  finally { paintTasks(); }
+}
+
 // ------------------------------------------------------------ router
 const ICONS = {
-  home: "M3 11 12 4l9 7M5 10v10h14V10", library: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  home: "M3 11 12 4l9 7M5 10v10h14V10", editor: "M4 6h16v12H4zM8 6v12M16 6v12M4 10h4M16 10h4M4 14h4M16 14h4", library: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   tasks: "M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1", settings: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2",
 };
 function nav(page) {
@@ -725,7 +761,7 @@ async function render() {
   nav(page);
   clearInterval(timer);
   if (current) { current.video.pause(); URL.revokeObjectURL(current.url); current = null; }
-  const pages = { home, library, tasks: tasksPage, settings, item: () => itemPage(id) };
+  const pages = { home, editor: () => editorPage({ h, card, dim, toast, t, size, download, runClean, paintTasks, local }), library, tasks: tasksPage, settings, item: () => itemPage(id) };
   let nodes;
   try { nodes = await (pages[page] || home)(); }
   catch (e) { nodes = [card(h("p", { className: "bad" }, String(e.message || e)))]; }

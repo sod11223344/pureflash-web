@@ -33,7 +33,7 @@ export async function info(url) {
       if (r.ok) { const j = await r.json(); Object.assign(out, { title: text(j.title || (j.html || "").replace(/<[^>]+>/g, " ")).slice(0, 140), author: j.author_name, thumb: j.thumbnail_url }); }
     } catch {}
     if (!out.title || !out.thumb) try {                                        // the site's own tiny worker reads the page's public link-preview tags
-      const r = await fetch("/api/info?url=" + encodeURIComponent(url));
+      const r = await api("/api/info", url);
       if (r.ok) { const j = await r.json(); out.title ||= text(j.title); out.thumb ||= j.thumb; out.description = text(j.description); out.pageStatus = j.status; out.hasVideoTag = j.video; }
     } catch {}
     if (!out.title && !out.thumb) out.limited = true;
@@ -57,7 +57,7 @@ export async function probe(url) {
 }
 async function viaWorker(url) {
   try {
-    const q = await fetch("/api/media?url=" + encodeURIComponent(url), { headers: { Range: "bytes=0-0" } });
+    const q = await api("/api/media", url, { Range: "bytes=0-0" });
     const type = (q.headers.get("content-type") || "").split(";")[0], cr = /\/(\d+)$/.exec(q.headers.get("content-range") || "");
     try { await q.body?.cancel(); } catch {}
     if (!q.ok || !/^(video|audio)\/|octet-stream/.test(type) || !cr) return { kind: "blocked" };
@@ -65,6 +65,18 @@ async function viaWorker(url) {
   } catch { return { kind: "blocked" }; }
 }
 const guessType = u => /\.(mp3|m4a|aac|wav|flac|ogg|opus)(\?|$)/i.test(u) ? "audio/mp4" : "video/mp4";
+
+// Proof of work for the site's worker: 12 leading zero bits of SHA-256(ts|path|url|nonce). A browser needs ~0.1-0.4 s; a bulk script pays it per request.
+async function pow(path, target) {
+  const ts = Date.now(), enc = new TextEncoder();
+  for (let n = 0; ; n++) {
+    const d = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(`${ts}|${path}|${target}|${n}`)));
+    if (d[0] === 0 && (d[1] >> 4) === 0) return `${ts}.${n}`;
+  }
+}
+async function api(path, target, headers = {}) {
+  return fetch(`${path}?url=${encodeURIComponent(target)}`, { headers: { ...headers, "x-pf-pow": await pow(path, target) } });
+}
 
 // ---------------------------------------------------------------- jobs (state survives a reload: the pieces are on disk)
 const jobs = new Map(), listeners = new Set();
@@ -111,7 +123,7 @@ async function run(j) {
     if (!j.ranges) { j.done = 0; j.pieces = 0; }                                  // without Range support a stop means starting over
     while (!j.total || j.done < j.total) {
       const from = j.done, to = j.total ? Math.min(j.total, from + tune.piece) - 1 : null;
-      const r = await fetch(j.via ? "/api/media?url=" + encodeURIComponent(j.url) : j.url, { signal: j.abort.signal, referrerPolicy: "no-referrer", credentials: "omit", headers: j.ranges ? { Range: `bytes=${from}-${to ?? ""}` } : {} });
+      const r = await (j.via ? api("/api/media", j.url, { Range: `bytes=${from}-${to ?? ""}`, }) : fetch(j.url, { signal: j.abort.signal, referrerPolicy: "no-referrer", credentials: "omit", headers: j.ranges ? { Range: `bytes=${from}-${to ?? ""}` } : {} }));
       if (!r.ok) throw Object.assign(new Error("HTTP " + r.status), { code: "http" });
       if (j.ranges && r.status !== 206) throw Object.assign(new Error("range"), { code: "range" });
       const h = await d.getFileHandle(`${j.id}.${j.pieces}`, { create: true }), w = await h.createWritable();

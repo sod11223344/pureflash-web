@@ -1,4 +1,5 @@
 const S = {
+  editor: ["المونتاج", "Editor"],
   dl_start: ["تحميل إلى هذا الجهاز", "Download to this device"], dl_pause: ["إيقاف", "Pause"], dl_resume: ["استئناف", "Resume"], dl_done: ["اكتمل التحميل:", "Downloaded:"],
   dl_queued: ["في الانتظار", "Queued"], dl_running: ["يحمّل", "Downloading"], dl_paused: ["متوقف", "Paused"], dl_done_: ["", ""],
   dl_resumable: ["يدعم الاستئناف", "Resumable"], dl_noresume: ["بلا استئناف (الإيقاف يعيد من البداية)", "Not resumable (a stop restarts it)"],
