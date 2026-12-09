@@ -321,6 +321,17 @@ function aiPanel(item, video, localUrl) {
 
 // ---- speech recognition on this device: Whisper Base (multilingual) in a worker, the whole file in 60 s pieces
 let asrWorker = null;
+// proactive memory guard (memguard.js): before a model loads, the page adds up what it already holds; if the new model would not fit in half of the device memory,
+// idle models are released first (only when no other task is running) and the task is refused instead of risking the device. While it runs, growth is watched.
+const heldMB = () => (asrWorker ? (asrModel().model ? 700 : 300) : 0) + workers.length * 800;
+async function room(need, id, ctl, job) {
+  const mem = await import("./memguard.js"); let g = await mem.check(need, heldMB());
+  if (!g.ok && ![...local].some(([k, j]) => k !== id && !j.done && !j.error)) {
+    asrWorker?.terminate(); asrWorker = null; workers.forEach(w => w.terminate()); workers.length = 0; g = await mem.check(need ? need : 0, 0);
+  }
+  if (!g.ok) throw new Error(t("mem_low").replace("{u}", g.used).replace("{l}", g.limit));
+  mem.watch(() => { toast(t("mem_stop")); ctl.abort(); }, () => job.done || job.error);
+}
 function toMono16k(chans) {
   const n = Math.floor(chans[0].length / 3), out = new Float32Array(n);
   for (let i = 0; i < n; i++) { let s = 0; for (const c of chans) s += c[3 * i] + c[3 * i + 1] + c[3 * i + 2]; out[i] = s / (3 * chans.length); }
@@ -347,6 +358,8 @@ function modelsCard() {
   pick.onchange = () => { localStorage.setItem("pf.asrModel", pick.checked ? "small" : "base"); toast(t("done")); };
   get.onclick = async () => {
     if (!confirm(t("mdl_confirm"))) return;
+    const mem = await import("./memguard.js"), g0 = await mem.check(asrWorker ? 0 : 700, heldMB());
+    if (!g0.ok) return toast(t("mem_low").replace("{u}", g0.used).replace("{l}", g0.limit));
     const est = await navigator.storage?.estimate?.().catch(() => null);                // a browser cannot see free RAM, but it can see free storage: refuse before a half download
     if (est && est.quota - est.usage < 450e6) return toast(t("mdl_space"));
     get.disabled = true; bar.style.display = ""; navigator.storage?.persist?.(); trial.on();
@@ -374,6 +387,7 @@ function asrCard(item, video) {
     local.set(id, job); toast(t("working"));
     let stage = "read"; const usesSmall = !!asrModel().model; if (usesSmall) trial.on();
     try {
+      await room(asrWorker ? 0 : usesSmall ? 700 : 300, id, ctl, job);
       const { extract } = await import("./audio.js"), file = await store.file(item), total = video.duration || 0, STEP = 60, cues = [], t0 = performance.now();
       if (!(total > 0)) throw new Error(t("pick_range"));
       asrWorker ||= new Worker("asrworker.js", { type: "module" });
@@ -513,6 +527,7 @@ async function deviceCard(item, video) {
     local.set(id, job); toast(t("ondev_loading"));
     let stage = "read";
     try {
+      await room(workers.length ? 0 : 800, id, ctl, job);
       const ai = await import("./ai.js"), { extract } = await import("./audio.js");
       log("process", "start", { name: item.name, size: item.size, at: +video.currentTime.toFixed(1), secs: +secs.value, ep });
       const startAt = video.currentTime, got = await extract(await store.file(item), startAt, +secs.value, { onStage: s => { stage = s; } });
@@ -759,6 +774,7 @@ async function runClean(it, c) {
   local.set(id, job); paintTasks();
   const PIECE = 90, M = 1, total = Math.max(1, Math.round((c.to - c.from) * 48000)), t0 = performance.now();
   try {
+    await room(workers.length ? 0 : 800, id, ctl, job);
     while (workers.length < 1) workers.push(new Worker("aiworker.js", { type: "module" }));
     const w = workers[0];
     ctl.signal.addEventListener("abort", () => w.postMessage({ type: "cancel" }));

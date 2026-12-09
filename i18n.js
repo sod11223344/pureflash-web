@@ -1,4 +1,5 @@
 const S = {
+  mem_low: ["الذاكرة لا تكفي الآن (مستخدم {u} من {l} ميجابايت). أغلق تبويبات أو تطبيقات ثم أعد المحاولة.", "Not enough memory right now ({u} of {l} MB in use). Close tabs or apps and try again."], mem_stop: ["توقفت المهمة لحماية ذاكرة الجهاز.", "The task was stopped to protect the device memory."],
   ov_tip: ["أصوات متداخلة في هذا السطر: قد ينقص النص صوت الشخص الأضعف، راجعه.", "Overlapping voices on this line: the quieter speaker may be missing, please check."],
   tmp_clean: ["تنظيف الملفات المؤقتة العالقة", "Clean leftover temporary files"], tmp_none: ["لا توجد ملفات عالقة.", "No leftover files."], tmp_confirm: ["حذف {n} ملفًا مؤقتًا ({s}) لا ينتمي إلى مكتبتك؟", "Delete {n} temporary files ({s}) that belong to no library item?"],
   mdl_ios: ["على الآيفون يُجرَّب بحذر ويُعطَّل تلقائيًا إن تعطّلت الصفحة.", "On iPhone it is tried carefully and switched off automatically if the page crashes."], mdl_space: ["لا توجد مساحة تخزين كافية (يلزم نحو 450 ميجابايت).", "Not enough free storage (about 450 MB needed)."],
