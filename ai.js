@@ -28,7 +28,7 @@ async function bytes(name, onBytes) {
   return all;
 }
 
-export async function load(ep, { onStatus, onBytes } = {}) {
+export async function load(ep, { onStatus, onBytes, threads } = {}) {
   let ort;
   try { ort = await import("./vendor/ort/ort.all.min.mjs"); } catch (e) { throw new StageError("model", "تعذّر تحميل مكتبة التشغيل", e); }
   const base = new URL("./vendor/ort/", location.href).href, name = "ort-wasm-simd-threaded.jsep";
@@ -41,7 +41,7 @@ export async function load(ep, { onStatus, onBytes } = {}) {
       ort.env.wasm.wasmPaths = { mjs: base + name + ".mjs", wasm: URL.createObjectURL(new Blob(blobs, { type: "application/wasm" })) };
     }
   } catch {}
-  ort.env.wasm.numThreads = crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1;
+  ort.env.wasm.numThreads = threads || (crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1);
   onStatus?.("model");
   const model = await bytes(MODEL, onBytes);
   onStatus?.("session");
@@ -50,7 +50,7 @@ export async function load(ep, { onStatus, onBytes } = {}) {
   try { session = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: "all" }); }
   catch (e) { throw new StageError("session", "تعذّرت تهيئة المحرك (" + String(e && e.message || e).slice(0, 80) + ")", e); }
   log("session", "ready", ep);
-  return { ort, session, ep };
+  return { ort, session, ep, threads: ort.env.wasm.numThreads };
 }
 
 // channels: Float32Array[] at 48 kHz. Returns the same channels with the music taken out (speech + effects).

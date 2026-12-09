@@ -10,7 +10,7 @@ addEventListener("message", async ({ data }) => {
   cancelled = false;
   let stage = "model";
   try {
-    if (!engine || engine.ep !== data.ep) { say({ type: "stage", stage: "model" }); engine = await ai.load(data.ep, { onBytes: n => say({ type: "bytes", n }) }); }
+    if (!engine || engine.ep !== data.ep || (data.threads && engine.threads !== data.threads)) { say({ type: "stage", stage: "model" }); engine = await ai.load(data.ep, { threads: data.threads, onBytes: n => say({ type: "bytes", n }) }); }
     stage = "process"; say({ type: "stage", stage });
     const t0 = performance.now();
     const clean = await ai.removeMusic(engine, data.channels, { hop: data.hop || undefined, signal: { get aborted() { return cancelled; } }, onProgress: p => say({ type: "progress", p }) });
