@@ -9,6 +9,8 @@ const L = (ar, en) => lang() === "en" ? en : ar;
 const REF = { gemm: 0, stepUs: 0, wasmLayerMs: 0, gpuEngineX: 3.86, wasmEngineX: 0.30 };
 Object.assign(REF, JSON.parse(localStorage.getItem("pf.diagref") || "null") || { gemm: 235, stepUs: 47, wasmLayerMs: 390 });
 
+// measured by the owner on an iPhone 13 (A15, 4 GB), iOS 18.6.2 with the experimental WebGPU switch on, 2026-12-09
+const PHONE_REF = { gemm: 28, gruGpuMs: 294.3, gruWasmMs: 1028, ortMs: 141, maxBufferMB: 256, estX: 0.23 };
 const KEY = "pf.diag", CRASH = "pf.diag.run";
 const sizeMB = n => n >= 1 << 30 ? (n / (1 << 30)).toFixed(2) + " GiB" : Math.round(n / (1 << 20)) + " MiB";
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -200,11 +202,26 @@ export async function diagPage({ h, card, dim }) {
     R.tests.sustained = { series, dropPct: drop }; show("hot", L("٦. حمل مستمر 45 ثانية", "6. 45 s sustained load"), [["GFLOPS / 5 s", series.join(" → ")], [L("هبوط الأداء (مؤشر على الحرارة)", "throughput drop (thermal proxy)"), `${drop}%`, drop > 25 ? "bad" : "ok"], [L("بطارية/حرارة", "battery/heat"), L("لا يقيسهما Safari: راقب نسبة البطارية يدويًا قبل/بعد", "Safari cannot read them: note the battery % by hand before/after")]]); save(); status.textContent = "";
   }
 
+  // ---------- 9. kernel tuning for this device
+  async function tuneTest() {
+    if (!adapter) return;
+    const { tune } = await import("./tune.js"), r = await tune({ device: await device(true), onStatus: x => { status.textContent = x; } });
+    R.tests.tune = r; status.textContent = "";
+    const rows = [...r.gemm.map(g => ["GEMM " + g.id, `${g.ms} ms ${g.diff ? "· diff " + g.diff : ""}`]), ...r.step.map(x => [x.id, x.ms ? `${x.ms} ms · diff ${x.diff}` : (x.note || "—")]),
+      [L("الطبقة الآن / الأفضل", "layer now / best"), `${r.layerMsNow} / ${r.layerMsBest ?? "—"} ms`, r.layerMsBest && r.layerMsBest < r.layerMsNow * 0.9 ? "ok" : ""], [L("الاختيار", "choice"), JSON.stringify(r.best)]];
+    show("tune", L("٩. ضبط النواة لهذا الجهاز (طبقة نافذة 2 ث)", "9. Kernel tuning for this device (one 2 s layer)"), rows); save();
+    const box = out.querySelector("#d-tune");
+    box.append(h("div", { className: "row" },
+      h("button", { className: "primary", disabled: !r.best, onclick: () => { localStorage.setItem("pf.tune", JSON.stringify(r.best)); status.textContent = L("طُبّق: يسري على الإزالة التالية", "Applied: used from the next removal"); } }, L("استخدم الأسرع", "Use the fastest")),
+      h("button", { onclick: () => { localStorage.removeItem("pf.tune"); status.textContent = L("أُعيد الافتراضي", "Defaults restored"); } }, L("إعادة الافتراضي", "Restore defaults"))));
+  }
+
   // ---------- 7. estimate and comparison
   function estimate() {
     const g = R.tests.gpu, w = R.tests.wasm, rows = [];
     if (g) { const f = Math.min(g.gemmGflops / REF.gemm, REF.stepUs / g.stepUs); rows.push([L("المحرك على WebGPU (تقدير)", "WebGPU engine (estimate)"), `${(REF.gpuEngineX * f).toFixed(2)}× ${L("من زمن الصوت", "real time")}`, f >= 0.25 ? "ok" : "bad"]); R.estimate = { gpuX: +(REF.gpuEngineX * f).toFixed(2) }; }
     if (w && w.layerMs) { const x = REF.wasmEngineX * REF.wasmLayerMs / w.layerMs; rows.push([L("مسار WASM (تقدير)", "WASM path (estimate)"), `${x.toFixed(2)}×`]); (R.estimate ||= {}).wasmX = +x.toFixed(2); }
+    rows.push([L("مرجع iPhone 13 (A15، iOS 18.6.2 مع WebGPU التجريبي)", "iPhone 13 reference (A15, iOS 18.6.2, experimental WebGPU)"), `GEMM ${PHONE_REF.gemm} · GRU gpu ${PHONE_REF.gruGpuMs} ms · wasm ${PHONE_REF.gruWasmMs} ms · ORT ${PHONE_REF.ortMs} ms · ${PHONE_REF.estX}×`]);
     rows.push([L("ملاحظة", "note"), L("تقدير بقياس نسبي إلى كمبيوتر التطوير؛ ليس ضمانًا. التجربة الفعلية على 20 ثانية من فيلم هي الحكم.", "Relative to the development PC; not a guarantee. A real 20 s clip is the final test.")]);
     show("est", L("٧. تقدير السرعة", "7. Speed estimate"), rows);
     const all = JSON.parse(localStorage.getItem(KEY) || "[]");
@@ -215,7 +232,7 @@ export async function diagPage({ h, card, dim }) {
     save();
   }
 
-  const heavy = new Set(["memory", "sustained"]);
+  const heavy = new Set(["memory", "sustained", "tuneTest"]);
   const run = (fn, label) => async e => { if (heavy.has(fn.name) && !confirm(L("هذا اختبار ثقيل: قد يبطئ الجهاز أو يعيد تحميل الصفحة. تابع؟", "This is a heavy test: it may slow the device or reload the page. Continue?"))) return; const b = e.target; b.disabled = true; status.textContent = label; try { await fn(); } catch (err) { status.textContent = String(err.message || err); } b.disabled = false; if (fn !== sustained) status.textContent = ""; estimate(); };
   const safe = async () => { await info(); await gpuBench(); await ortGpu(); await wasm(); };
   const copy = () => { navigator.clipboard?.writeText(JSON.stringify(R, null, 1)); status.textContent = L("نُسخ التقرير", "Report copied"); };
@@ -226,6 +243,7 @@ export async function diagPage({ h, card, dim }) {
       h("div", { className: "row" },
         h("button", { className: "primary", onclick: run(safe, L("جارٍ القياس…", "Measuring…")) }, L("١–٤ اختبارات آمنة", "1–4 safe tests")),
         h("button", { onclick: run(memory, L("اختبار الذاكرة…", "Memory test…")) }, L("٥ حدود الذاكرة (قد تعيد تحميل الصفحة)", "5 memory limits (may reload the page)")),
+        h("button", { onclick: run(tuneTest, L("ضبط النواة…", "Tuning…")) }, L("٩ ضبط النواة (نحو دقيقة)", "9 Kernel tuning (about a minute)")),
         h("button", { onclick: run(sustained, L("حمل مستمر…", "Sustained load…")) }, L("٦ حمل 45 ثانية", "6 45 s load")),
         h("button", { onclick: copy }, L("نسخ التقرير", "Copy report"))), status),
     out];

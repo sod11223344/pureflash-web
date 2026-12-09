@@ -7,6 +7,8 @@ const SIMD = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123
 // Seconds of audio per separation window. Measured on 12 cinematic scenes with the real engine (GPU buffers peak / SI-SDR vs speech+effects):
 // 4 s 1124 MB / 9.7 dB, 3 s 906 MB / 16.0 dB, 2 s 601 MB / 11.0 dB. Phones and low-memory devices use 2 s (iOS ends a page near 1.5-2 GB), everything else keeps 4 s.
 // A person can force 2, 3 or 4 in Settings.
+// kernel choice measured on this device by the tuning test (tune.js); null = defaults
+export const tuneChoice = () => { try { return JSON.parse(localStorage.getItem("pf.tune") || "null"); } catch { return null; } };
 export const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 export function windowSeconds(r) {
   const forced = +localStorage.getItem("pf.win");

@@ -47,14 +47,14 @@ export async function setupOrt(threads) {
   return ort;
 }
 
-export async function load(ep, { onStatus, onBytes, threads, usePipeline = true } = {}) {
+export async function load(ep, { onStatus, onBytes, threads, usePipeline = true, tune } = {}) {
   const ort = await setupOrt(threads);
   if (ep === "webgpu" && usePipeline) {                      // GRU layers on our own WGSL kernels, the rest on WebGPU (see gpugru.js)
     ort.env.wasm.numThreads = 1;
     try {
       onStatus?.("model");
       const { GpuBandit } = await import("./gpugru.js");
-      const gb = await GpuBandit.create(ort, { onBytes, onStatus });
+      const gb = await GpuBandit.create(ort, { onBytes, onStatus, tune });
       const session = { gb, run: async ({ spec }) => ({ stems: { data: await gb.run(spec.data, spec.dims[3]) } }) };
       return { ort, session, ep, threads: 1, pipeline: true };
     } catch (e) { log("session", "gpu pipeline unavailable, using the plain graph", String(e && e.message || e).slice(0, 160)); }

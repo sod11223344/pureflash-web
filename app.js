@@ -3,7 +3,7 @@ import * as dl from "./dl.js";
 import { editorPage } from "./editor.js";
 import { diagPage } from "./diag.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
-import { probe, checkSTFT, windowSeconds, isIOS } from "./device.js";
+import { probe, checkSTFT, windowSeconds, isIOS, tuneChoice } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
 import { log, logError, dump, clear } from "./log.js";
 
@@ -549,7 +549,7 @@ async function deviceCard(item, video) {
           else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage, name: m.name }));
         };
         const copy = N === 1 ? chans : chans.map(c => c.slice());
-        w.postMessage({ type: "run", ep, window: Math.round(caps.winSec * 48000), shard: N > 1 ? { k, n: N } : undefined, channels: copy }, copy.map(c => c.buffer));
+        w.postMessage({ type: "run", ep, tune: tuneChoice(), window: Math.round(caps.winSec * 48000), shard: N > 1 ? { k, n: N } : undefined, channels: copy }, copy.map(c => c.buffer));
       })));
       let clean;
       if (N === 1) clean = { channels: parts[0].channels, took: parts[0].took };
@@ -808,7 +808,7 @@ async function runClean(it, c) {
           else if (m.type === "done") ok(m);
           else if (m.type === "error") bad(new Error(m.message));
         };
-        w.postMessage({ type: "run", ep, window: Math.round(windowSeconds({ ios: isIOS(), memoryHint: navigator.deviceMemory }) * 48000), channels: chans }, chans.map(x => x.buffer));
+        w.postMessage({ type: "run", ep, tune: tuneChoice(), window: Math.round(windowSeconds({ ios: isIOS(), memoryHint: navigator.deviceMemory }) * 48000), channels: chans }, chans.map(x => x.buffer));
       });
       const off = Math.round((a - s0) * 48000), len = Math.min(total - written, Math.round((b - a) * 48000)), out = new Int16Array(len * 2);
       for (let i = 0; i < len; i++) for (let k = 0; k < 2; k++) out[i * 2 + k] = Math.max(-1, Math.min(1, res.channels[Math.min(k, res.channels.length - 1)][off + i] || 0)) * 32767;

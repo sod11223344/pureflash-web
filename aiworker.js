@@ -10,7 +10,7 @@ addEventListener("message", async ({ data }) => {
   cancelled = false;
   let stage = "model";
   try {
-    if (!engine || engine.ep !== data.ep || (data.threads && engine.threads !== data.threads)) { say({ type: "stage", stage: "model" }); engine = await ai.load(data.ep, { threads: data.threads, onBytes: n => say({ type: "bytes", n }) }); }
+    if (!engine || engine.ep !== data.ep || (data.threads && engine.threads !== data.threads)) { say({ type: "stage", stage: "model" }); engine = await ai.load(data.ep, { threads: data.threads, tune: data.tune, onBytes: n => say({ type: "bytes", n }) }); }
     if (data.tune && engine.session.gb) Object.assign(engine.session.gb, data.tune);
     stage = "process"; say({ type: "stage", stage });
     const t0 = performance.now();

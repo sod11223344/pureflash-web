@@ -134,6 +134,83 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   }
 }`;
 
+// ---- variants for phones (Apple A15 measured 28 GFLOPS with the kernels above): 4-wide loads, optional half-precision weights ----
+// X (rows,K) f32, Wt (2,K,N) as vec4 along N, 4 rows per thread so each weight load is used four times.
+const GEMM4 = /* wgsl */`
+struct P { rows: u32, K: u32, N: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read> Wt: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> Bw: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> G: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let d = wg.z; let n4 = wg.x * 64u + li.x; let row0 = wg.y * 4u; let N4 = p.N / 4u;
+  var acc: array<vec4<f32>, 4>;
+  for (var k = 0u; k < p.K; k++) {
+    let w = Wt[(d * p.K + k) * N4 + n4];
+    for (var r = 0u; r < 4u; r++) { let gr = min(row0 + r, p.rows - 1u); acc[r] += X[gr * p.K + k] * w; }
+  }
+  let b = Bw[d * N4 + n4];
+  for (var r = 0u; r < 4u; r++) { if (row0 + r < p.rows) { G[(d * p.rows + row0 + r) * N4 + n4] = acc[r] + b; } }
+}`;
+
+// Recurrence with 4 hidden units per thread (vec4 weight loads), K split over 4 thread groups; one workgroup covers all 256 units of R batch rows.
+const STEP4 = (R, H) => /* wgsl */`
+${H ? "enable f16;" : ""}
+struct S { seq: u32, b: u32, step: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> G: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> Rt: array<vec4<${H ? "f16" : "f32"}>>;
+@group(0) @binding(2) var<storage, read> bR: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Y: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform> p: S;
+var<workgroup> hs: array<f32, ${R * 256}>;
+var<workgroup> part: array<vec4<f32>, ${4 * 3 * R * 64}>;
+fn sig(x: vec4<f32>) -> vec4<f32> { return 1.0 / (1.0 + exp(-x)); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let d = wg.y; let b0 = wg.x * ${R}u; let jl = li.x % 64u; let ks = li.x / 64u;
+  var t = p.step; if (d == 1u) { t = p.seq - 1u - p.step; }
+  var tp = 0u; if (p.step > 0u) { if (d == 0u) { tp = t - 1u; } else { tp = t + 1u; } }
+  if (ks == 0u) {
+    for (var r = 0u; r < ${R}u; r++) {
+      var v = vec4<f32>(0.0);
+      if (p.step > 0u && b0 + r < p.b) { v = Y[((tp * 2u + d) * p.b + b0 + r) * 64u + jl]; }
+      hs[r * 256u + jl * 4u] = v.x; hs[r * 256u + jl * 4u + 1u] = v.y; hs[r * 256u + jl * 4u + 2u] = v.z; hs[r * 256u + jl * 4u + 3u] = v.w;
+    }
+  }
+  workgroupBarrier();
+  var az: array<vec4<f32>, ${R}>; var ar: array<vec4<f32>, ${R}>; var an: array<vec4<f32>, ${R}>;
+  let base = d * 256u * 192u;
+  for (var k = ks * 64u; k < ks * 64u + 64u; k++) {
+    let o = base + k * 192u + jl;
+    let wz = vec4<f32>(Rt[o]); let wr = vec4<f32>(Rt[o + 64u]); let wn = vec4<f32>(Rt[o + 128u]);
+    for (var r = 0u; r < ${R}u; r++) { let h = hs[r * 256u + k]; az[r] += wz * h; ar[r] += wr * h; an[r] += wn * h; }
+  }
+  for (var r = 0u; r < ${R}u; r++) {
+    part[((ks * ${R}u + r) * 3u + 0u) * 64u + jl] = az[r]; part[((ks * ${R}u + r) * 3u + 1u) * 64u + jl] = ar[r]; part[((ks * ${R}u + r) * 3u + 2u) * 64u + jl] = an[r];
+  }
+  workgroupBarrier();
+  if (ks != 0u) { return; }
+  let bz = bR[d * 192u + jl]; let br = bR[d * 192u + 64u + jl]; let bn = bR[d * 192u + 128u + jl];
+  for (var r = 0u; r < ${R}u; r++) {
+    let row = b0 + r;
+    if (row < p.b) {
+      var sz = bz; var sr = br; var sn = bn;
+      for (var q = 0u; q < 4u; q++) {
+        sz += part[((q * ${R}u + r) * 3u + 0u) * 64u + jl]; sr += part[((q * ${R}u + r) * 3u + 1u) * 64u + jl]; sn += part[((q * ${R}u + r) * 3u + 2u) * 64u + jl];
+      }
+      let g = ((d * p.seq + t) * p.b + row) * 192u;
+      let z = sig(G[g + jl] + sz);
+      let rg = sig(G[g + 64u + jl] + sr);
+      let n = tanh(G[g + 128u + jl] + rg * sn);
+      let hp = vec4<f32>(hs[r * 256u + jl * 4u], hs[r * 256u + jl * 4u + 1u], hs[r * 256u + jl * 4u + 2u], hs[r * 256u + jl * 4u + 3u]);
+      Y[((t * 2u + d) * p.b + row) * 64u + jl] = (1.0 - z) * n + z * hp;
+    }
+  }
+}`;
+export const KERNELS = { GEMM, GEMM4, STEP, STEP2, STEP4 };
+
 const U = GPUBufferUsage;
 // float32 -> IEEE half bits (round to nearest even), packed into a Uint16Array
 function toHalf(a) {
@@ -148,7 +225,7 @@ function toHalf(a) {
 }
 
 export class GpuBandit {
-  static async create(ort, { base = "models/seg2/", onBytes, onStatus } = {}) {
+  static async create(ort, { base = "models/seg2/", onBytes, onStatus, tune } = {}) {
     const self = new GpuBandit(); self.ort = ort;
     const fetchBytes = async url => {
       let r; try { r = await fetch(url); } catch (e) { throw new StageError("model", `تعذّر تنزيل ${url}`, e); }
@@ -194,9 +271,11 @@ export class GpuBandit {
     });
     const mod = code => dev.createShaderModule({ code });
     self.gemm = dev.createComputePipeline({ layout: "auto", compute: { module: mod(GEMM), entryPoint: "main" } });
-    self.mod = mod; self.steps = {}; self.R = 4; self.split = true; self.half = false;
+    self.mod = mod; self.steps = {}; self.R = 4; self.split = true; self.half = false; self.v4 = false; self.g4 = false;
     self.uni = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
     self.G = null; self.yieldMs = 0; self.slice = 32;
+    Object.assign(self, tune || {});   // measured choice for this device (tune.js), e.g. { v4, R, half, g4, slice }
+    if (self.g4) self.gemm = dev.createComputePipeline({ layout: "auto", compute: { module: mod(GEMM4), entryPoint: "main" } });
     // last use of every tensor, to free GPU memory early
     self.last = new Map();
     self.plan.segments.forEach((s, i) => s.in.forEach(n => self.last.set(n, 2 * i)));
@@ -205,7 +284,7 @@ export class GpuBandit {
     return self;
   }
 
-  stepPipe(R) { const H = this.half && this.dev.features.has("shader-f16"), k = R + (this.split ? "s" : "") + (H ? "h" : ""); return this.steps[k] ||= this.dev.createComputePipeline({ layout: "auto", compute: { module: this.mod((this.split ? STEP2 : STEP)(R, H)), entryPoint: "main" } }); }
+  stepPipe(R) { const H = this.half && this.dev.features.has("shader-f16"), k = R + (this.v4 ? "v" : this.split ? "s" : "") + (H ? "h" : ""); return this.steps[k] ||= this.dev.createComputePipeline({ layout: "auto", compute: { module: this.mod((this.v4 ? STEP4 : this.split ? STEP2 : STEP)(R, H)), entryPoint: "main" } }); }
 
   gru(k, xt) {
     const R = this.R, step = this.stepPipe(R);
@@ -221,7 +300,7 @@ export class GpuBandit {
       const u = dev.createBuffer({ size: seq * 256, usage: U.UNIFORM | U.COPY_DST }), sd = new Uint32Array(seq * 64);
       for (let s = 0; s < seq; s++) { sd[s * 64] = seq; sd[s * 64 + 1] = b; sd[s * 64 + 2] = s; }
       dev.queue.writeBuffer(u, 0, sd); this.stepBufs.set(skey, u); return u; })();
-    const gkey = k + "|" + skey + "|" + R + this.split + this.half; let groups = perY.get(gkey);
+    const gkey = k + "|" + skey + "|" + R + this.split + this.half + this.v4; let groups = perY.get(gkey);
     if (!groups || groups.G !== this.G) {
       groups = []; groups.G = this.G;
       for (let s = 0; s < seq; s++) groups.push(dev.createBindGroup({ layout: step.getBindGroupLayout(0), entries: [
@@ -234,14 +313,14 @@ export class GpuBandit {
     pass.setBindGroup(0, dev.createBindGroup({ layout: this.gemm.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: xt.gpuBuffer } }, { binding: 1, resource: { buffer: w.Wt } }, { binding: 2, resource: { buffer: w.bW } },
       { binding: 3, resource: { buffer: this.G } }, { binding: 4, resource: { buffer: ub } }] }));
-    pass.dispatchWorkgroups(768 / 64, Math.ceil(rows / 64), 2);
+    if (this.g4) pass.dispatchWorkgroups(3, Math.ceil(rows / 4), 2); else pass.dispatchWorkgroups(768 / 64, Math.ceil(rows / 64), 2);
     pass.end(); dev.queue.submit([enc.finish()]);
     // the recurrence is submitted in slices of SLICE steps: the GPU can switch to the page's own drawing between slices
     for (let s0 = 0; s0 < seq; s0 += this.slice) {
       enc = dev.createCommandEncoder(); pass = enc.beginComputePass(); pass.setPipeline(step);
       for (let s = s0; s < Math.min(seq, s0 + this.slice); s++) {
         pass.setBindGroup(0, groups[s]);
-        pass.dispatchWorkgroups(Math.ceil(b / R), 2, this.split ? 4 : 1);
+        pass.dispatchWorkgroups(Math.ceil(b / R), 2, this.split && !this.v4 ? 4 : 1);
       }
       pass.end(); dev.queue.submit([enc.finish()]);
     }
