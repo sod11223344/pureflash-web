@@ -58,7 +58,12 @@ addEventListener("message", async ({ data }) => {
       const SHORT = { yes: "نعم", yeah: "نعم", no: "لا", okay: "حسنًا", ok: "حسنًا", thanks: "شكرًا", "thank you": "شكرًا لك", hello: "مرحبًا", hi: "مرحبًا", hey: "مرحبًا", bye: "وداعًا", goodbye: "وداعًا", please: "من فضلك", sorry: "آسف", "i'm sorry": "أنا آسف", what: "ماذا؟", why: "لماذا؟", really: "حقًا؟", sure: "بالتأكيد", right: "صحيح", wait: "انتظر", stop: "توقف", "come on": "هيا", oh: "آه", wow: "واو", "good morning": "صباح الخير", "good night": "تصبح على خير", "excuse me": "عفوًا", "of course": "بالطبع" };
       for (let i = 0; i < data.texts.length; i++) {
         const src = data.texts[i], key = src.toLowerCase().replace(/[^\p{L}' ]/gu, "").trim();
-        if (words(src) <= 2 && !/\[\d+\]/.test(src)) { const q = SHORT[key]; out.push(q ? q + (/[?]$/.test(src) && !q.endsWith("؟") ? "؟" : "") : ""); continue; }
+        if (words(src) <= 2 && !/\[\d+\]/.test(src)) {
+          const q = SHORT[key]; if (q) { out.push(q + (/[?]$/.test(src) && !q.endsWith("؟") ? "؟" : "")); continue; }
+          // not in the list: translate it, but only trust a short, clean answer (the model invents text for one or two words); otherwise the source stays
+          const r = (await mt([src], { num_beams: 4, max_new_tokens: 24 }))[0].translation_text;
+          out.push(r && !bad(src, r) && r.length <= 4 * src.length + 8 && words(r) <= 5 ? r : ""); continue;
+        }
         let tr = (await mt([src], data.opts || { num_beams: 2, max_new_tokens: 200 }))[0].translation_text;
         if (bad(src, tr)) {
           tr = (await mt([src], { num_beams: 1, max_new_tokens: 200 }))[0].translation_text;
@@ -76,7 +81,8 @@ addEventListener("message", async ({ data }) => {
     say({ type: "stage", stage: "process" });
     const opt = { return_timestamps: true, chunk_length_s: 30, stride_length_s: 5, task: data.task === "translate" ? "translate" : "transcribe", no_repeat_ngram_size: 4 };
     if (data.lang) opt.language = data.lang;
-    const t0 = performance.now(), out = await asr(data.audio, opt);
+    const padded = new Float32Array(data.audio.length + 24000); padded.set(data.audio);   // 1.5 s of silence at the end: Whisper otherwise drops the last sentence
+    const t0 = performance.now(), out = await asr(padded, opt);
     const cues = (out.chunks || []).map(c => ({ start: (c.timestamp[0] ?? 0) + data.offset, end: (c.timestamp[1] ?? c.timestamp[0] + 2) + data.offset, text: c.text.trim() })).filter(c => c.text && !/^[\[(][^\])]*[\])]$/.test(c.text) && !/^[\[(♪\s]*(music|applause|laughter|screaming|silence|blank_audio)/i.test(c.text));
     say({ type: "done", id: data.id, cues, took: (performance.now() - t0) / 1000 });
   } catch (e) { say({ type: "error", id: data.id, stage: "model", message: String(e && e.message || e).slice(0, 200) }); }

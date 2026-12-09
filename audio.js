@@ -7,15 +7,15 @@ import { lang } from "./i18n.js";
 const RATE = 48000, WHOLE_LIMIT = 120 * 2 ** 20;
 const ar = lang() === "ar";
 const say = (a, e) => (ar ? a : e);
-const fourcc = (d, o) => String.fromCharCode(d.getUint8(o), d.getUint8(o + 1), d.getUint8(o + 2), d.getUint8(o + 3));
+export const fourcc = (d, o) => String.fromCharCode(d.getUint8(o), d.getUint8(o + 1), d.getUint8(o + 2), d.getUint8(o + 3));
 const RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
-async function view(file, pos, len) {
+export async function view(file, pos, len) {
   try { return new DataView(await file.slice(pos, pos + len).arrayBuffer()); }
   catch (e) { throw new StageError("read", say("تعذّرت قراءة الملف من التخزين", "The file could not be read"), e); }
 }
 
-function* boxes(d, s, e) {
+export function* boxes(d, s, e) {
   let p = s;
   while (p + 8 <= e) {
     let size = d.getUint32(p), head = 8;
@@ -26,9 +26,9 @@ function* boxes(d, s, e) {
     p += size;
   }
 }
-const child = (d, b, type) => { if (b) for (const c of boxes(d, b.s, b.e)) if (c.type === type) return c; return null; };
+export const child = (d, b, type) => { if (b) for (const c of boxes(d, b.s, b.e)) if (c.type === type) return c; return null; };
 
-async function findMoov(file) {
+export async function findMoov(file) {
   let pos = 0; const tops = [];
   while (pos + 8 <= file.size && tops.length < 64) {
     const d = await view(file, pos, 16);

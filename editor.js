@@ -1,13 +1,14 @@
-// Video editor: clips on a timeline (trim, split, order, speed, volume), text and picture overlays, dip-to-black transitions, subtitles burned in,
-// music removal per clip, and an MP4 export by WebCodecs (frame by frame, written straight to disk, never the whole film in RAM).
-// Not preserved: HDR (frames pass through a canvas = SDR), the pitch of sped-up audio (it follows the speed).
+// Video editor: clips on a timeline (trim, split, order, speed with pitch kept, volume), text and picture overlays, dip-to-black or cross-fade transitions,
+// subtitles burned in, music removal per clip, and an MP4 export by WebCodecs: sequential decode (no seek per frame) -> canvas -> H.264, written to disk.
+// Not preserved: HDR (frames pass through a canvas = SDR; clips are flagged), audio is re-encoded (AAC).
 import * as store from "./store.js";
 import { extract } from "./audio.js";
 import { lang } from "./i18n.js";
+import { openVideo, VideoSource, SeekSource } from "./videodec.js";
 import { Muxer, ArrayBufferTarget, FileSystemWritableFileStreamTarget } from "./vendor/mux/mp4-muxer.mjs";
 
 const L = (ar, en) => lang() === "en" ? en : ar;
-const KEY = "pf.project", DIP = 0.4;
+const KEY = "pf.project", DIP = 0.4, XF = 0.5;
 const fresh = () => ({ clips: [], texts: [], images: [], trans: "none", subs: true, res: "source", fps: 30 });
 const load = () => { try { return { ...fresh(), ...JSON.parse(localStorage.getItem(KEY)) }; } catch { return fresh(); } };
 const uid = () => crypto.randomUUID?.() || String(Date.now()) + Math.random().toString(16).slice(2);
@@ -15,32 +16,47 @@ const dur = c => Math.max(0.05, (c.to - c.from) / c.speed);
 const fmt = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
 
 // ------------------------------------------------------------ timeline maths (shared by preview and export)
-function layout(P) { let at = 0; return P.clips.map(c => { const o = { c, start: at, end: at + dur(c) }; at = o.end; return o; }); }
-const total = P => P.clips.reduce((a, c) => a + dur(c), 0);
-function whereIs(lay, t) { return lay.find(o => t >= o.start && t < o.end) || lay[lay.length - 1]; }
+// o = {c, start, end, xin, xout}: xin/xout = seconds shared with the previous / next clip (cross-fade only)
+export function layout(P) {
+  const out = []; let prev = null;
+  for (const c of P.clips) {
+    const x = P.trans === "cross" && prev ? Math.min(XF, dur(prev.c) / 2, dur(c) / 2) : 0, start = prev ? prev.end - x : 0, o = { c, start, end: start + dur(c), xin: x, xout: 0 };
+    if (prev) prev.xout = x; out.push(o); prev = o;
+  }
+  return out;
+}
+export const total = P => { const l = layout(P); return l.length ? l[l.length - 1].end : 0; };
+const active = (lay, t) => { const a = lay.filter(o => t >= o.start && t < o.end); return a.length ? a : [lay[lay.length - 1]]; };
 const srcTime = (o, t) => o.c.from + (t - o.start) * o.c.speed;
-const fadeOf = (P, o, t) => P.trans === "dip" ? Math.max(0, Math.min(1, (t - o.start) / DIP, (o.end - t) / DIP)) : 1;
+const alphaOf = (P, o, t) => P.trans === "dip" ? Math.max(0, Math.min(1, (t - o.start) / DIP, (o.end - t) / DIP)) : o.xin ? Math.min(1, (t - o.start) / o.xin) : 1;
+// sound gain of a clip at timeline time t
+function gainOf(P, o, t) {
+  let g = o.c.vol;
+  if (P.trans === "dip") g *= Math.max(0, Math.min(1, (t - o.start) / DIP, (o.end - t) / DIP));
+  else if (P.trans === "cross") { if (o.xin) g *= Math.min(1, (t - o.start) / o.xin); if (o.xout) g *= Math.min(1, (o.end - t) / o.xout); }
+  return g;
+}
 
 const imgCache = new Map();
-function bitmap(src) {
-  if (!imgCache.has(src)) { const i = new Image(); i.src = src; imgCache.set(src, i); }
-  return imgCache.get(src);
-}
-function draw(ctx, W, H, P, o, t, video, cuesOf) {
+function bitmap(src) { if (!imgCache.has(src)) { const i = new Image(); i.src = src; imgCache.set(src, i); } return imgCache.get(src); }
+// layers: [{o, img, dw?, dh?, rot?}] bottom first; dw/dh = display size of the unrotated picture (pixel aspect applied), rot = degrees clockwise
+function draw(ctx, W, H, P, layers, t, cuesOf) {
   ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-  if (video && video.videoWidth) {
-    const s = Math.min(W / video.videoWidth, H / video.videoHeight), w = video.videoWidth * s, h = video.videoHeight * s;
-    ctx.globalAlpha = fadeOf(P, o, t); ctx.drawImage(video, (W - w) / 2, (H - h) / 2, w, h); ctx.globalAlpha = 1;
+  for (const l of layers) if (l.img) {
+    const cw = l.dw || l.img.videoWidth || l.img.displayWidth, ch = l.dh || l.img.videoHeight || l.img.displayHeight; if (!cw) continue;
+    const turn = l.rot === 90 || l.rot === 270, vw = turn ? ch : cw, vh = turn ? cw : ch, s = Math.min(W / vw, H / vh);
+    ctx.save(); ctx.globalAlpha = alphaOf(P, l.o, t); ctx.translate(W / 2, H / 2); ctx.rotate((l.rot || 0) * Math.PI / 180); ctx.drawImage(l.img, -cw * s / 2, -ch * s / 2, cw * s, ch * s); ctx.restore();
   }
   for (const im of P.images) if (t >= im.start && t < im.start + im.dur) {
     const b = bitmap(im.src); if (b.complete && b.naturalWidth) { const w = im.w * W, h = w * b.naturalHeight / b.naturalWidth; ctx.drawImage(b, im.x * W, im.y * H, w, h); }
   }
   for (const tx of P.texts) if (t >= tx.start && t < tx.start + tx.dur) {
-    ctx.font = `700 ${Math.round(tx.size * H)}px system-ui, sans-serif`; ctx.fillStyle = tx.color; ctx.textBaseline = "top"; ctx.shadowColor = "#000"; ctx.shadowBlur = H * 0.01;
+    ctx.font = `700 ${Math.round(tx.size * H)}px system-ui, sans-serif`; ctx.fillStyle = tx.color; ctx.textBaseline = "top"; ctx.textAlign = "left"; ctx.shadowColor = "#000"; ctx.shadowBlur = H * 0.01;
     ctx.fillText(tx.text, tx.x * W, tx.y * H); ctx.shadowBlur = 0;
   }
-  if (P.subs && o) {
-    const st = srcTime(o, t), cues = cuesOf(o.c.item), cue = cues.find(q => st >= q.start && st < q.end);
+  const top = layers[layers.length - 1];
+  if (P.subs && top) {
+    const o = top.o, st = srcTime(o, t), cue = cuesOf(o.c.item).find(q => st >= q.start && st < q.end);
     if (cue) {
       const size = Math.round(H * 0.045); ctx.font = `600 ${size}px system-ui, sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
       const lines = wrap(ctx, cue.text, W * 0.86); let y = H * 0.95;
@@ -55,6 +71,29 @@ function wrap(ctx, text, max) {
   if (cur) lines.push(cur); return lines;
 }
 
+// ------------------------------------------------------------ pitch-preserving speed change (WSOLA: overlap-add of frames picked by best waveform match)
+export function stretch(ch, speed) {
+  if (Math.abs(speed - 1) < 0.005) return ch;
+  const n = ch[0].length, F = 1536, S = F / 2, SEARCH = 192, win = new Float32Array(F); for (let i = 0; i < F; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * (i + 0.5) / F);
+  const outN = Math.max(1, Math.floor(n / speed)), out = ch.map(() => new Float32Array(outN + F)), norm = new Float32Array(outN + F), mono = ch[0];
+  let prev = 0;                                         // where the previous chosen frame started, so the next one should continue from prev+S
+  for (let o = 0, k = 0; o < outN; o += S, k++) {
+    const nominal = Math.round(o * speed); let best = nominal;
+    if (k > 0) {
+      const want = prev + S; let bc = -Infinity;
+      for (let d = -SEARCH; d <= SEARCH; d += 2) {
+        const c = nominal + d; if (c < 0 || c + F > n) continue;
+        let acc = 0; for (let i = 0; i < 384; i += 2) acc += mono[want + i] * mono[c + i];
+        if (want + 384 <= n && acc > bc) { bc = acc; best = c; }
+      }
+    }
+    prev = best;
+    for (let c = 0; c < ch.length; c++) { const src = ch[c], dst = out[c]; for (let i = 0; i < F; i++) { const s = best + i < n ? src[best + i] : 0; dst[o + i] += s * win[i]; } }
+    for (let i = 0; i < F; i++) norm[o + i] += win[i];
+  }
+  return out.map(a => { const r = new Float32Array(outN); for (let i = 0; i < outN; i++) r[i] = norm[i] > 1e-3 ? a[i] / norm[i] : 0; return r; });
+}
+
 // ------------------------------------------------------------ export
 const CODECS = ["avc1.640034", "avc1.640033", "avc1.64002a", "avc1.640028", "avc1.4d0028", "avc1.42001f"];
 async function pickVideoConfig(W, H, fps) {
@@ -65,33 +104,43 @@ async function pickVideoConfig(W, H, fps) {
   }
   return null;
 }
-async function audioChunk(file, from, len, speed, vol, fadeIn, fadeOut, outLen) {
-  const got = await extract(file, from, len), ch = got.channels, n = ch[0].length;
-  const ctx = new OfflineAudioContext(2, Math.max(1, Math.ceil(outLen * 48000)), 48000), buf = ctx.createBuffer(2, n, 48000);
-  buf.copyToChannel(ch[0], 0); buf.copyToChannel(ch[1] || ch[0], 1);
-  const src = ctx.createBufferSource(), g = ctx.createGain(); src.buffer = buf; src.playbackRate.value = speed; src.connect(g).connect(ctx.destination);
-  g.gain.setValueAtTime(vol * (fadeIn ? 0 : 1), 0); if (fadeIn) g.gain.linearRampToValueAtTime(vol, fadeIn);
-  if (fadeOut) { g.gain.setValueAtTime(vol, Math.max(0, outLen - fadeOut)); g.gain.linearRampToValueAtTime(0, outLen); }
-  src.start(); return ctx.startRendering();
+
+// sound of timeline window [w0,w1): every clip touching it is cut from its source (the music-free file when it covers the range), stretched,
+// faded, mixed. Returns planar stereo Float32Arrays at 48 kHz.
+async function mixWindow(P, lay, w0, w1, fileOf) {
+  const N = Math.round((w1 - w0) * 48000), mix = [new Float32Array(N), new Float32Array(N)];
+  for (const o of lay) {
+    if (o.end <= w0 || o.start >= w1) continue;
+    const c = o.c, a = Math.max(w0, o.start), b = Math.min(w1, o.end), s0 = c.from + (a - o.start) * c.speed, s1 = c.from + (b - o.start) * c.speed;
+    const ok = c.clean && s0 >= c.clean.from - 0.01 && s1 <= c.clean.to + 0.01, file = ok ? await fileOf(c.clean.id) : await fileOf(c.item), base = ok ? c.clean.from : 0;
+    const got = await extract(file, Math.max(0, s0 - base), s1 - s0), src = got.channels.length > 1 ? got.channels : [got.channels[0], got.channels[0]], st = stretch(src, c.speed);
+    const at = Math.round((a - w0) * 48000);
+    for (let i = 0; i < st[0].length && at + i < N; i++) { const g = gainOf(P, o, a + i / 48000); mix[0][at + i] += st[0][i] * g; mix[1][at + i] += st[1][i] * g; }
+  }
+  return mix;
 }
 
-export async function exportProject(P, { onProgress, signal, cuesOf, fileOf }) {
+export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, force }) {
   if (!P.clips.length) throw new Error(L("لا توجد مقاطع", "No clips"));
   if (!globalThis.VideoEncoder) throw new Error(L("المتصفح لا يدعم ترميز الفيديو (WebCodecs)", "This browser has no WebCodecs video encoder"));
-  const lay = layout(P), T = total(P), media = new Map();
-  for (const c of P.clips) if (!media.has(c.item)) {
-    const file = await fileOf(c.item), v = document.createElement("video"); v.muted = true; v.preload = "auto"; v.playsInline = true; v.src = URL.createObjectURL(file);
-    await new Promise((ok, bad) => { v.onloadedmetadata = ok; v.onerror = () => bad(new Error(L("تعذّر فتح ", "Cannot open ") + file.name)); }); media.set(c.item, { v, file });
-  }
-  const first = media.get(P.clips[0].item).v; let W = first.videoWidth || 1280, H = first.videoHeight || 720;
+  const lay = layout(P), T = total(P), infos = new Map(), files = new Map(), srcs = new Map(), stats = { decoder: 0, seek: 0, hdr: false };
+  for (const c of P.clips) if (!infos.has(c.item)) { const f = await fileOf(c.item); files.set(c.item, f); const i = await openVideo(f).catch(() => null); infos.set(c.item, i); if (i?.hdr) stats.hdr = true; }
+  const getSrc = o => {
+    if (!srcs.has(o.c.id)) { const i = infos.get(o.c.item), f = files.get(o.c.item); srcs.set(o.c.id, i && !force?.seek ? new VideoSource(f, i, o.c.from) : new SeekSource(f)); }
+    return srcs.get(o.c.id);
+  };
+  const first = infos.get(P.clips[0].item); let W, H;
+  if (first) { const turn = first.rot === 90 || first.rot === 270; W = turn ? first.dh : first.dw; H = turn ? first.dw : first.dh; } else { const s = new SeekSource(files.get(P.clips[0].item)); await s.ready; W = s.v.videoWidth || 1280; H = s.v.videoHeight || 720; s.release(); }
   if (P.res !== "source") { const h = +P.res; if (H > h) { W = Math.round(W * h / H); H = h; } }
+  if (force?.size) [W, H] = force.size;
   W -= W % 2; H -= H % 2;
-  const fps = +P.fps || 30, vcfg = first.videoWidth ? await pickVideoConfig(W, H, fps) : null;
+  const fps = +P.fps || 30, vcfg = await pickVideoConfig(W, H, fps);
   if (!vcfg) throw new Error(L("هذا الجهاز لا يرمّز الفيديو بهذه الدقة والمعدل", "This device cannot encode video at this size and frame rate"));
   const acfgAac = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 };
   const aac = globalThis.AudioEncoder && (await AudioEncoder.isConfigSupported(acfgAac).catch(() => ({}))).supported;
   const acfg = aac ? acfgAac : { codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 160000 };
   const opfs = navigator.storage?.getDirectory && globalThis.FileSystemFileHandle?.prototype.createWritable;
+  if (!opfs && T * vcfg.bitrate / 8 > 400e6) throw new Error(L("هذا المتصفح يبني الملف في الذاكرة؛ اختر دقة أقل أو مدة أقصر (الحد نحو 400 ميجابايت)", "This browser builds the file in memory; choose a lower size or a shorter edit (limit about 400 MB)"));
   const id = uid(); let writable = null, target;
   if (opfs) { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); writable = await (await d.getFileHandle(id, { create: true })).createWritable(); target = new FileSystemWritableFileStreamTarget(writable); }
   else target = new ArrayBufferTarget();
@@ -99,50 +148,47 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf }) {
   let fail = null;
   const venc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { fail = e; } }); venc.configure(vcfg);
   const aenc = globalThis.AudioEncoder ? new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: e => { fail = e; } }) : null; aenc?.configure(acfg);
-  const cv = document.createElement("canvas"); cv.width = W; cv.height = H; const ctx = cv.getContext("2d", { alpha: false });
+  const cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(W, H) : Object.assign(document.createElement("canvas"), { width: W, height: H }), ctx = cv.getContext("2d", { alpha: false });
   const N = Math.ceil(T * fps), t0 = performance.now();
   try {
-    // video: every output frame is a seek + draw + encode
     for (let i = 0; i < N; i++) {
       if (signal?.aborted) throw new DOMException("cancelled", "AbortError"); if (fail) throw fail;
-      const t = i / fps, o = whereIs(lay, t), m = media.get(o.c.item), want = Math.min(srcTime(o, t), (m.v.duration || 1e9) - 0.001);
-      if (Math.abs(m.v.currentTime - want) > 1 / 240) { m.v.currentTime = want; await new Promise(ok => { const f = () => ok(); m.v.addEventListener("seeked", f, { once: true }); setTimeout(ok, 3000); }); }
-      draw(ctx, W, H, P, o, t, m.v.videoWidth ? m.v : null, cuesOf);
+      const t = i / fps, act = active(lay, t), layers = [];
+      for (const o of act) { const s = getSrc(o); layers.push({ o, ...(await s.frameAt(Math.max(0, srcTime(o, t)))) }); }
+      draw(ctx, W, H, P, layers, t, cuesOf);
       const frame = new VideoFrame(cv, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
       venc.encode(frame, { keyFrame: i % (fps * 2) === 0 }); frame.close();
-      while (venc.encodeQueueSize > 6) await new Promise(r => setTimeout(r, 4));
+      while (venc.encodeQueueSize > 6) await new Promise(r => setTimeout(r, 2));
       if (i % 5 === 0) { const p = i / N * 0.85; onProgress?.(p, (performance.now() - t0) / 1000 / Math.max(p, 0.001) * (1 - p)); }
+      for (const [k, s] of srcs) if (!lay.find(o => o.c.id === k && o.end > t)) { s.release(); srcs.delete(k); }   // done with this clip
     }
+    for (const s of srcs.values()) stats[s.kind]++; for (const [, s] of srcs) s.release();
     await venc.flush();
-    // audio: per clip in 30 s pieces of the source, mixed through an offline context (speed, volume, dip fades), then encoded
-    if (aenc) for (const o of lay) {
-      const c = o.c, cleanOk = c.clean && c.from >= c.clean.from - 0.01 && c.to <= c.clean.to + 0.01;
-      const file = cleanOk ? await fileOf(c.clean.id) : media.get(c.item).file, base = cleanOk ? c.clean.from : 0, STEP = 30;
-      for (let a = c.from; a < c.to - 0.001; a += STEP) {
-        if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
-        const b = Math.min(c.to, a + STEP), outLen = (b - a) / c.speed, tl0 = o.start + (a - c.from) / c.speed;
-        const buf = await audioChunk(file, a - base, b - a, c.speed, c.vol, P.trans === "dip" && a === c.from ? DIP : 0, P.trans === "dip" && b === c.to ? DIP : 0, outLen);
-        const n = buf.length, data = new Float32Array(n * 2); data.set(buf.getChannelData(0), 0); data.set(buf.getChannelData(1), n);
-        for (let p = 0; p < n; p += 48000) {
-          const len = Math.min(48000, n - p), part = new Float32Array(len * 2); part.set(data.subarray(p, p + len), 0); part.set(data.subarray(n + p, n + p + len), len);
-          aenc.encode(new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: len, numberOfChannels: 2, timestamp: Math.round((tl0 + p / 48000) * 1e6), data: part }));
-        }
-        onProgress?.(0.85 + 0.14 * (o.start + (b - c.from) / c.speed) / T, 0);
+    if (aenc) for (let w0 = 0; w0 < T; w0 += 20) {
+      if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
+      const w1 = Math.min(T, w0 + 20), mix = await mixWindow(P, lay, w0, w1, fileOf), n = mix[0].length;
+      for (let p = 0; p < n; p += 48000) {
+        const len = Math.min(48000, n - p), part = new Float32Array(len * 2); part.set(mix[0].subarray(p, p + len), 0); part.set(mix[1].subarray(p, p + len), len);
+        aenc.encode(new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: len, numberOfChannels: 2, timestamp: Math.round((w0 + p / 48000) * 1e6), data: part }));
       }
-      await aenc.flush();
+      while (aenc.encodeQueueSize > 20) await new Promise(r => setTimeout(r, 4));
+      onProgress?.(0.85 + 0.14 * w1 / T, 0);
     }
+    await aenc?.flush();
     muxer.finalize();
     let size = 0;
     if (writable) { await writable.close(); writable = null; size = (await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("media")).getFileHandle(id)).getFile()).size; }
     const item = { id, name: L("مونتاج", "Edit") + " " + new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-") + ".mp4", type: "video/mp4", added: Date.now(), cues: [], size, where: "opfs" };
-    if (!writable && target instanceof ArrayBufferTarget) { const blob = new Blob([target.buffer], { type: "video/mp4" }); await store.save(item, new Response(blob).body); } else await store.put(item);
+    if (target instanceof ArrayBufferTarget) { const blob = new Blob([target.buffer], { type: "video/mp4" }); item.size = blob.size; await store.save(item, new Response(blob).body); } else await store.put(item);
     onProgress?.(1, 0);
-    return { item, info: { W, H, fps, codec: vcfg.codec, audio: acfg.codec, seconds: T, took: (performance.now() - t0) / 1000, bitrate: vcfg.bitrate } };
+    const took = (performance.now() - t0) / 1000;
+    return { item, info: { noAudio: !aenc, inMemory: !opfs, W, H, fps, codec: vcfg.codec, audio: acfg.codec, seconds: T, took, speedX: T / took, bitrate: vcfg.bitrate, ...stats } };
   } catch (e) {
     try { venc.close(); aenc?.close(); } catch {}
+    for (const s of srcs.values()) s.release();
     if (writable) { await writable.abort().catch(() => {}); (await navigator.storage.getDirectory().then(d => d.getDirectoryHandle("media"))).removeEntry(id).catch(() => {}); }
     throw e;
-  } finally { for (const m of media.values()) URL.revokeObjectURL(m.v.src); }
+  }
 }
 
 // ------------------------------------------------------------ page
@@ -159,22 +205,33 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
   const inspector = h("div", {}), outBox = h("div", {});
   const PXS = () => Math.max(6, Math.min(40, 900 / Math.max(10, total(P))));
 
-  async function videoFor(c) {
-    if (!vids.has(c.item)) { const f = await store.file(byId.get(c.item)), v = document.createElement("video"); v.playsInline = true; v.preload = "auto"; v.src = URL.createObjectURL(f); vids.set(c.item, v); await new Promise(ok => { v.onloadedmetadata = ok; v.onerror = ok; setTimeout(ok, 4000); }); }
-    return vids.get(c.item);
+  async function mediaFor(c) {
+    let m = vids.get(c.id);
+    if (!m) { const f = await store.file(byId.get(c.item)), v = document.createElement("video"); v.playsInline = true; v.preload = "auto"; v.src = URL.createObjectURL(f); m = { v, a: null, cid: null }; vids.set(c.id, m); await new Promise(ok => { v.onloadedmetadata = ok; v.onerror = ok; setTimeout(ok, 4000); }); }
+    if (c.clean && m.cid !== c.clean.id) { const e = byId.get(c.clean.id) || await store.get(c.clean.id); if (e) { if (m.a) URL.revokeObjectURL(m.a.src); m.a = new Audio(URL.createObjectURL(await store.file(e))); m.cid = c.clean.id; } }
+    if (!c.clean && m.a) { m.a.pause(); m.a = null; m.cid = null; }
+    return m;
   }
+  const stopAll = () => vids.forEach(m => { m.v.pause(); m.a?.pause(); });
   async function frame(seeking) {
     const lay = layout(P); if (!lay.length) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 960, 540); return paintClock(); }
-    now = Math.max(0, Math.min(now, total(P) - 0.001)); const o = whereIs(lay, now), v = await videoFor(o.c), want = srcTime(o, now);
-    for (const [id, x] of vids) if (id !== o.c.item && !x.paused) x.pause();
-    v.muted = o.c.vol === 0; v.volume = Math.min(1, o.c.vol); v.playbackRate = Math.min(16, Math.max(0.0625, o.c.speed));
-    if (seeking || Math.abs(v.currentTime - want) > 0.35) v.currentTime = want;
-    if (playing && v.paused) v.play().catch(() => {}); if (!playing && !v.paused) v.pause();
-    draw(ctx, 960, 540, P, o, now, v, cuesOf); paintClock();
+    now = Math.max(0, Math.min(now, total(P) - 0.001)); const act = active(lay, now), layers = [], ids = new Set(act.map(o => o.c.id));
+    for (const [id, m] of vids) if (!ids.has(id)) { if (!m.v.paused) m.v.pause(); m.a?.pause(); }
+    for (const o of act) {
+      const c = o.c, m = await mediaFor(c), want = srcTime(o, now), g = Math.max(0, Math.min(1, gainOf(P, o, now))), cleanOk = m.a && c.clean && want >= c.clean.from && want <= c.clean.to;
+      const v = m.v; v.playbackRate = Math.min(16, Math.max(0.0625, c.speed)); v.preservesPitch = true; v.muted = !!cleanOk || g === 0; v.volume = g;
+      if (seeking || Math.abs(v.currentTime - want) > 0.35) v.currentTime = want;
+      if (m.a) { m.a.playbackRate = v.playbackRate; m.a.preservesPitch = true; m.a.volume = g; const aw = want - c.clean.from; if (cleanOk && (seeking || Math.abs(m.a.currentTime - aw) > 0.35)) m.a.currentTime = Math.max(0, aw); }
+      const wantAudio = playing && cleanOk;
+      if (playing && v.paused) v.play().catch(() => {}); if (!playing && !v.paused) v.pause();
+      if (m.a) { if (wantAudio && m.a.paused) m.a.play().catch(() => {}); if (!wantAudio && !m.a.paused) m.a.pause(); }
+      layers.push({ o, img: v });
+    }
+    draw(ctx, 960, 540, P, layers, now, cuesOf); paintClock();
   }
   function paintClock() { clock.textContent = `${fmt(now)} / ${fmt(total(P))}`; seek.value = total(P) ? Math.round(now / total(P) * 1000) : 0; paintHead(); }
-  function loop(ts) { if (!playing) return; now += (ts - last) / 1000; last = ts; if (now >= total(P)) { playing = false; now = 0; vids.forEach(v => v.pause()); } frame(false); raf = requestAnimationFrame(loop); }
-  const play = h("button", { className: "primary", onclick: () => { playing = !playing; play.textContent = playing ? "⏸" : "▶"; if (playing) { last = performance.now(); raf = requestAnimationFrame(loop); } else vids.forEach(v => v.pause()); } }, "▶");
+  function loop(ts) { if (!playing) return; now += (ts - last) / 1000; last = ts; if (now >= total(P)) { playing = false; now = 0; stopAll(); } frame(false); raf = requestAnimationFrame(loop); }
+  const play = h("button", { className: "primary", onclick: () => { playing = !playing; play.textContent = playing ? "⏸" : "▶"; if (playing) { last = performance.now(); raf = requestAnimationFrame(loop); } else stopAll(); } }, "▶");
 
   let head = null;
   function paintHead() { if (head) head.style.left = 6 + now * PXS() + "px"; }
@@ -221,7 +278,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
   const addSel = h("select", {}, ...pickable.map(i => h("option", { value: i.id }, i.name)));
   const imgIn = h("input", { type: "file", accept: "image/*", hidden: true, onchange: async e => { const f = e.target.files[0]; if (!f) return; if (f.size > 4 * 2 ** 20) return toast(L("الصورة أكبر من 4 ميجابايت", "Picture over 4 MB")); const src = await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(f); }); const x = { id: uid(), src, start: now, dur: 3, x: 0.05, y: 0.05, w: 0.2 }; P.images.push(x); sel = { kind: "image", id: x.id }; save(); paintAll(); frame(true); } });
   const opt = (v, a, b) => h("option", { value: v }, L(a, b));
-  const sTrans = h("select", { onchange: e => { P.trans = e.target.value; save(); frame(true); } }, opt("none", "بلا انتقال", "No transition"), opt("dip", "انتقال عبر الأسود", "Dip to black"));
+  const sTrans = h("select", { onchange: e => { P.trans = e.target.value; save(); frame(true); } }, opt("none", "بلا انتقال", "No transition"), opt("dip", "انتقال عبر الأسود", "Dip to black"), opt("cross", "تلاشٍ متقاطع", "Cross-fade"));
   const sRes = h("select", { onchange: e => { P.res = e.target.value; save(); } }, opt("source", "دقة المصدر (حتى 4K)", "Source size (up to 4K)"), opt("1080", "1080p", "1080p"), opt("720", "720p", "720p"));
   const sFps = h("select", { onchange: e => { P.fps = +e.target.value; save(); } }, opt("24", "24 إطارًا", "24 fps"), opt("30", "30 إطارًا", "30 fps"), opt("60", "60 إطارًا", "60 fps"));
   const sSubs = h("input", { type: "checkbox", checked: P.subs, onchange: e => { P.subs = e.target.checked; save(); frame(true); } });
@@ -234,7 +291,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
     try {
       const r = await exportProject(P, { signal: exp.signal, cuesOf, fileOf: async k => store.file(byId.get(k) || await store.get(k)), onProgress: (p, left) => { prog.value = p; job.p = p; job.eta = left; eta.textContent = left ? `${L("المتبقي", "left")} ${fmt(left)}` : ""; paintTasks(); } });
       job.done = true; const f = await store.file(r.item), i = r.info;
-      outBox.replaceChildren(h("video", { src: URL.createObjectURL(f), controls: true, style: "width:100%;border-radius:12px" }), dim(`${i.W}×${i.H} · ${i.fps} fps · ${i.codec} / ${i.audio} · ${fmt(i.seconds)} → ${fmt(i.took)} · ${size(r.item.size)}`), h("button", { onclick: () => download(f, r.item.name) }, L("تنزيل الملف", "Download file")), dim(L("محفوظ أيضًا في المكتبة. HDR لا يُحفظ في هذا المسار.", "Also saved in the library. HDR is not kept on this path.")));
+      outBox.replaceChildren(h("video", { src: URL.createObjectURL(f), controls: true, style: "width:100%;border-radius:12px" }), dim(`${i.W}×${i.H} · ${i.fps} fps · ${i.codec} / ${i.audio} · ${fmt(i.seconds)} → ${fmt(i.took)} (${i.speedX.toFixed(1)}×) · ${size(r.item.size)}`), i.noAudio ? h("p", { className: "bad" }, L("هذا الجهاز لا يرمّز الصوت: الملف بلا صوت", "This device cannot encode audio: the file has no sound")) : null, i.hdr ? h("p", { className: "bad" }, L("تنبيه: مصدر HDR حُوّل إلى SDR في هذا المسار", "Note: an HDR source was converted to SDR on this path")) : null, h("button", { onclick: () => download(f, r.item.name) }, L("تنزيل الملف", "Download file")), dim(L("محفوظ أيضًا في المكتبة. HDR لا يُحفظ في هذا المسار.", "Also saved in the library. HDR is not kept on this path.")));
     } catch (e) { job.error = e.name === "AbortError" ? t("cancelled") : String(e.message || e); outBox.replaceChildren(h("p", { className: "bad" }, job.error)); }
     expBtn.disabled = false; cancelBtn.hidden = true; prog.style.display = "none"; paintTasks();
   } }, L("تصدير MP4", "Export MP4")), cancelBtn = h("button", { hidden: true, onclick: () => exp?.abort() }, t("cancel"));
