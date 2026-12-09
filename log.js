@@ -12,7 +12,10 @@ export class StageError extends Error {
 
 function save() { try { localStorage.setItem(KEY, JSON.stringify(lines.slice(-MAX))); } catch {} }
 
+const IN_WORKER = typeof window === "undefined";      // a worker has no localStorage: its lines go to the page, which keeps the log
+
 export function log(stage, message, data) {
+  if (IN_WORKER) { try { postMessage({ type: "log", stage, message, data }); } catch {} return; }
   let extra = "";
   if (data !== undefined) { try { extra = " " + (typeof data === "string" ? data : JSON.stringify(data)); } catch { extra = " [data]"; } }
   lines.push(`${new Date().toISOString().slice(11, 23)} [${stage}] ${message}${extra}`.slice(0, 600));

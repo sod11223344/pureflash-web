@@ -274,7 +274,7 @@ function aiPanel(item, video, localUrl) {
 }
 
 // ---- music removal on this device (Bandit v2 through onnxruntime-web): short clips
-let engine = null;
+let worker = null;
 async function deviceCard(item, video) {
   const caps = await probe();
   const ep = caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
@@ -289,16 +289,27 @@ async function deviceCard(item, video) {
       const ai = await import("./ai.js"), { extract } = await import("./audio.js");
       log("process", "start", { name: item.name, size: item.size, at: +video.currentTime.toFixed(1), secs: +secs.value, ep });
       const got = await extract(await store.file(item), video.currentTime, +secs.value, { onStage: s => { stage = s; } });
-      const chans = got.channels;
+      const chans = got.channels, seconds = chans[0].length / 48000;
       stage = "model";
-      if (!engine || engine.ep !== ep) engine = await ai.load(ep, { onBytes: n => { job.p = Math.min(0.05, n / 3e9); paintTasks(); } });
-      stage = "process";
-      const t0 = performance.now();
-      const clean = await ai.removeMusic(engine, chans, { signal: ctl.signal, onProgress: p => { job.p = 0.05 + p * 0.95; paintTasks(); } });
-      const took = (performance.now() - t0) / 1000, blob = ai.wav(clean), url = URL.createObjectURL(blob);
-      log("process", "done", { seconds: chans[0].length / 48000, took: +took.toFixed(1), ep });
+      worker ||= new Worker("aiworker.js", { type: "module" });
+      const clean = await new Promise((ok, bad) => {
+        ctl.signal.addEventListener("abort", () => worker.postMessage({ type: "cancel" }));
+        worker.onerror = e => { worker = null; bad(Object.assign(new Error(e.message || "worker"), { stage })); };
+        worker.onmessage = ({ data: m }) => {
+          if (m.type === "log") log(m.stage, m.message, m.data);
+          else if (m.type === "stage") { stage = m.stage; job.stage = stage; }
+          else if (m.type === "bytes") { job.p = Math.min(0.05, m.n / 3e9); paintTasks(); }
+          else if (m.type === "progress") { job.p = 0.05 + m.p * 0.95; job.eta = (performance.now() - tRun) / m.p * (1 - m.p) / 1000; paintTasks(); }
+          else if (m.type === "done") ok(m);
+          else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage, name: m.name }));
+        };
+        const tRun = performance.now();
+        worker.postMessage({ type: "run", ep, channels: chans }, chans.map(c => c.buffer));
+      });
+      const took = clean.took, blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
+      log("process", "done", { seconds, took: +took.toFixed(1), ep });
       job.done = true; paintTasks();
-      result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${(chans[0].length / 48000).toFixed(0)} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
+      result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${seconds.toFixed(0)} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
         h("button", { onclick: () => download(blob, `${base(item.name)} no-music.wav`) }, "WAV ↓"));
     } catch (e) {
       const st = e.stage || stage;
@@ -384,7 +395,7 @@ async function paintTasks() {
   if (!list) return;
   const mine = [...local.entries()].reverse().map(([id, j]) => card(
     h("div", { className: "row" }, h("span", { className: "grow" }, h("bdi", {}, j.title)),
-      h("span", { className: j.error ? "bad" : j.done ? "ok" : "dim" }, j.error || (j.done ? t("done") : Math.round(j.p * 100) + "%")),
+      h("span", { className: j.error ? "bad" : j.done ? "ok" : "dim" }, j.error || (j.done ? t("done") : (j.stage ? t("stage_" + j.stage) + " · " : "") + Math.round(j.p * 100) + "%" + (j.eta ? ` · ${t("left")} ${clock(j.eta)}` : ""))),
       !j.done && !j.error && j.abort ? h("button", { onclick: () => j.abort.abort() }, t("cancel")) : null),
     h("progress", { max: 1, value: j.done ? 1 : j.p || 0 })));
   let theirs = [];
@@ -511,5 +522,6 @@ if ("serviceWorker" in navigator && isSecureContext) {
   navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && !sessionStorage.getItem("pf.reloaded")) { sessionStorage.setItem("pf.reloaded", "1"); location.reload(); } });
   navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(e => log("page", "service worker " + (e && e.message)));
 }
-await hello();
-render();
+const first = hello();
+render();                                    // the page is drawn at once; the computer check never delays it
+first.then(() => { if (bridge.there) render(); });

@@ -54,9 +54,9 @@ export async function load(ep, { onStatus, onBytes } = {}) {
 }
 
 // channels: Float32Array[] at 48 kHz. Returns the same channels with the music taken out (speech + effects).
-export async function removeMusic(engine, channels, { onProgress, signal } = {}) {
+export async function removeMusic(engine, channels, { onProgress, signal, hop = HOP } = {}) {
   const { ort, session } = engine, n = channels[0].length;
-  const starts = []; for (let s = 0; s === 0 || s + HOP < n; s += HOP) starts.push(s);
+  const starts = []; for (let s = 0; s === 0 || s + hop < n; s += hop) starts.push(s);
   const fade = Float32Array.from({ length: WINDOW }, (_, i) => Math.sin(Math.PI * (i + 0.5) / WINDOW) ** 2);
   const sum = channels.map(() => new Float32Array(n)), weight = new Float32Array(n);
   let step = 0;
