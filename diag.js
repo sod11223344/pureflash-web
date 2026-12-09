@@ -238,6 +238,38 @@ export async function diagPage({ h, card, dim }) {
     show("full", L("١٠. المحرك الكامل (صوت تجريبي)", "10. Whole engine (test sound)"), rows); save(); status.textContent = "";
   }
 
+  // ---------- 11. where the time goes: every ORT segment, every GRU layer, read-back, STFT/ISTFT, load phases, warnings (one 2 s window, synchronised after each part)
+  async function profile() {
+    if (!adapter) return;
+    const ai = await import("./ai.js"), { tuneChoice } = await import("./device.js"), { stft } = await import("./stft.js");
+    const logs = [], keep = { warn: console.warn, error: console.error, log: console.log }, grab = k => (...a) => { const t = a.map(String).join(" "); if (/webgpu|cpu|assigned|fallback|unsupported|not support/i.test(t)) logs.push(k + ": " + t.slice(0, 160)); keep[k].apply(console, a); };
+    console.warn = grab("warn"); console.error = grab("error"); console.log = grab("log");
+    mark("profile load");
+    try {
+      const tl0 = performance.now(), eng = await ai.load("webgpu", { tune: tuneChoice(), onStatus: s => { status.textContent = String(s); } }), loadS = (performance.now() - tl0) / 1000, gb = eng.session.gb;
+      const dev = gb.dev, lim = dev.limits;
+      mark("profile run");
+      const n = 96000, x = new Float32Array(n); for (let i = 0; i < n; i++) x[i] = 0.2 * Math.sin(i * 0.031) * Math.sin(i * 0.0002) + 0.1 * Math.sin(i * 0.17) + (Math.random() - 0.5) * 0.03;
+      const ts = performance.now(), { data, frames } = stft(x), stftMs = performance.now() - ts;
+      await gb.run(data, frames);                                   // warm-up (pipelines, bind groups)
+      gb.prof = null; gb.sync = true; const t0 = performance.now(); const out = await gb.run(data, frames); const total = performance.now() - t0; gb.sync = false;
+      const { istft } = await import("./stft.js"), ti = performance.now(); istft(out.subarray(0, 1025 * frames * 2), frames, n); const istftMs = performance.now() - ti;
+      const p = gb.prof, seg = p.each, gru = p.geach, segs = Object.keys(seg).map(k => +seg[k].toFixed(0)), grus = Object.keys(gru).map(k => +gru[k].toFixed(0));
+      const sumSeg = segs.reduce((a, b) => a + b, 0), sumGru = grus.reduce((a, b) => a + b, 0);
+      R.tests.profile = { loadS: +loadS.toFixed(1), loadParts: { fetchS: +(gb.loadMs.fetch / 1000).toFixed(1), sessionsMs: gb.loadMs.sessions }, totalMs: Math.round(total), segMs: segs, gruMs: grus, readMs: Math.round(p.read || 0), stftMs: Math.round(stftMs), istftMs: Math.round(istftMs),
+        limits: { wgStorage: lim.maxComputeWorkgroupStorageSize, invocations: lim.maxComputeInvocationsPerWorkgroup, buffer: lim.maxBufferSize, binding: lim.maxStorageBufferBindingSize, x: lim.maxComputeWorkgroupSizeX }, adapterInfo: "adapterInfo" in dev, warnings: logs.slice(0, 12), tune: tuneChoice() };
+      const pct = v => `${(100 * v / total).toFixed(0)}%`;
+      show("prof", L("١١. أين يذهب الوقت (نافذة 2 ث، مزامنة بعد كل جزء)", "11. Where the time goes (one 2 s window, synchronised after each part)"), [
+        [L("المجموع", "total"), `${Math.round(total)} ms`], [L("أجزاء ORT الـ17", "17 ORT parts"), `${sumSeg} ms (${pct(sumSeg)}) · ${segs.join(" ")}`],
+        [L("طبقات GRU الـ16 (GEMM + خطوات)", "16 GRU layers (GEMM + steps)"), `${sumGru} ms (${pct(sumGru)}) · ${grus.join(" ")}`],
+        [L("قراءة النتيجة من GPU", "read-back from GPU"), `${Math.round(p.read || 0)} ms (${pct(p.read || 0)})`], [L("STFT / ISTFT على المعالج", "STFT / ISTFT on the CPU"), `${Math.round(stftMs)} / ${Math.round(istftMs)} ms`],
+        [L("تحميل المحرك", "engine load"), `${loadS.toFixed(1)} s · ${L("تنزيل/قراءة", "fetch")} ${(gb.loadMs.fetch / 1000).toFixed(1)} s · ${L("جلسات ORT", "ORT sessions")} ${gb.loadMs.sessions.join(" ")} ms`],
+        [L("حدود جهاز ORT", "ORT device limits"), `workgroup storage ${lim.maxComputeWorkgroupStorageSize} · invocations ${lim.maxComputeInvocationsPerWorkgroup} · buffer ${sizeMB(lim.maxBufferSize)}`],
+        [L("تحذيرات ORT (سقوط إلى CPU؟)", "ORT warnings (CPU fallback?)"), logs.length ? logs.slice(0, 6).join(" | ") : L("لا شيء", "none"), logs.length ? "bad" : "ok"]]); unmark();
+    } catch (e) { show("prof", L("١١. أين يذهب الوقت", "11. Where the time goes"), [[L("فشل", "failed"), String(e.message || e).slice(0, 200), "bad"]]); unmark(); }
+    console.warn = keep.warn; console.error = keep.error; console.log = keep.log; save(); status.textContent = "";
+  }
+
   // ---------- 7. estimate and comparison
   function estimate() {
     const g = R.tests.gpu, w = R.tests.wasm, rows = [];
@@ -254,7 +286,7 @@ export async function diagPage({ h, card, dim }) {
     save();
   }
 
-  const heavy = new Set(["memory", "sustained", "tuneTest", "fullEngine"]);
+  const heavy = new Set(["memory", "sustained", "tuneTest", "fullEngine", "profile"]);
   const run = (fn, label) => async e => { if (heavy.has(fn.name) && !confirm(L("هذا اختبار ثقيل: قد يبطئ الجهاز أو يعيد تحميل الصفحة. تابع؟", "This is a heavy test: it may slow the device or reload the page. Continue?"))) return; const b = e.target; b.disabled = true; status.textContent = label; try { await fn(); } catch (err) { status.textContent = String(err.message || err); } b.disabled = false; if (fn !== sustained) status.textContent = ""; estimate(); };
   const safe = async () => { await info(); await gpuBench(); await ortGpu(); await wasm(); };
   const copy = () => { navigator.clipboard?.writeText(JSON.stringify(R, null, 1)); status.textContent = L("نُسخ التقرير", "Report copied"); };
@@ -267,6 +299,7 @@ export async function diagPage({ h, card, dim }) {
         h("button", { onclick: run(memory, L("اختبار الذاكرة…", "Memory test…")) }, L("٥ حدود الذاكرة (قد تعيد تحميل الصفحة)", "5 memory limits (may reload the page)")),
         h("button", { onclick: run(tuneTest, L("ضبط النواة…", "Tuning…")) }, L("٩ ضبط النواة (نحو دقيقة)", "9 Kernel tuning (about a minute)")),
         h("button", { onclick: run(fullEngine, L("المحرك الكامل…", "Whole engine…")) }, L("١٠ المحرك الكامل (تنزيل نحو 160 MB مرة واحدة)", "10 Whole engine (downloads about 160 MB once)")),
+        h("button", { onclick: run(profile, L("تحليل مفصل…", "Profiling…")) }, L("١١ تحليل مفصل لأين يذهب الوقت (تنزيل نحو 160 MB مرة واحدة)", "11 Where the time goes (downloads about 160 MB once)")),
         h("button", { onclick: run(sustained, L("حمل مستمر…", "Sustained load…")) }, L("٦ حمل 45 ثانية", "6 45 s load")),
         h("button", { onclick: copy }, L("نسخ التقرير", "Copy report"))), status),
     out];

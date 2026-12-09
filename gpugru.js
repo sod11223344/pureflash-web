@@ -209,7 +209,67 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
     }
   }
 }`;
-export const KERNELS = { GEMM, GEMM4, STEP, STEP2, STEP4 };
+// Tiled recurrence: one workgroup computes 4*U hidden units (3 gates) for ALL 64 batch rows of one direction, so every weight is read once per step
+// instead of once per row (the row-per-workgroup kernels re-read the whole 0.4 MB matrix 128 times per step). K is walked in chunks of 32 held in workgroup memory.
+// mode "cached" / "alu" are for diagnosis only (wrong results): weights read from a tiny region / no weight loads at all.
+const STEP5 = (U, H, mode = "normal") => /* wgsl */`
+${H ? "enable f16;" : ""}
+struct S { seq: u32, b: u32, step: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> G: array<f32>;
+@group(0) @binding(1) var<storage, read> Rt: array<${H ? "f16" : "f32"}>;
+@group(0) @binding(2) var<storage, read> bR: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(4) var<uniform> p: S;
+const UW = ${4 * U}u; const CW = ${12 * U}u;
+var<workgroup> hT: array<f32, 2048>;
+var<workgroup> wS: array<f32, ${32 * 12 * U}>;
+fn sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let tid = li.x; let d = wg.y; let jb = wg.x * UW; let row = tid & 63u; let ug = tid >> 6u;
+  var t = p.step; if (d == 1u) { t = p.seq - 1u - p.step; }
+  var tp = 0u; if (p.step > 0u) { if (d == 0u) { tp = t - 1u; } else { tp = t + 1u; } }
+  var az: array<f32, ${U}>; var ar: array<f32, ${U}>; var an: array<f32, ${U}>;
+  for (var kc = 0u; kc < 8u; kc++) {
+    for (var i = 0u; i < 8u; i++) {
+      let idx = tid + i * 256u; let rr = idx >> 5u; let kk = idx & 31u; var v = 0.0;
+      if (p.step > 0u && rr < p.b) { v = Y[((tp * 2u + d) * p.b + rr) * 256u + kc * 32u + kk]; }
+      hT[kk * 64u + rr] = v;
+    }
+    for (var i = 0u; i < ${Math.ceil(32 * 12 * U / 256)}u; i++) {
+      let idx = tid + i * 256u;
+      if (idx < ${32 * 12 * U}u) {
+        let kk = idx / CW; let c = idx % CW; let gate = c / UW; let u = c % UW;
+        ${mode === "alu" ? "wS[idx] = f32(idx & 15u) * 0.001 + 0.0 * f32(Rt[0]);" : mode === "cached" ? "wS[idx] = f32(Rt[((d * 256u + kc * 32u + kk) * 768u + gate * 256u + jb + u) & 1023u]);" : "wS[idx] = f32(Rt[(d * 256u + kc * 32u + kk) * 768u + gate * 256u + jb + u]);"}
+      }
+    }
+    workgroupBarrier();
+    for (var kk = 0u; kk < 32u; kk++) {
+      let h = hT[kk * 64u + row];
+      for (var u2 = 0u; u2 < ${U}u; u2++) {
+        let base = kk * CW + ug * ${U}u + u2;
+        az[u2] += wS[base] * h; ar[u2] += wS[base + UW] * h; an[u2] += wS[base + 2u * UW] * h;
+      }
+    }
+    workgroupBarrier();
+  }
+  if (row < p.b) {
+    let g = ((d * p.seq + t) * p.b + row) * 768u;
+    for (var u2 = 0u; u2 < ${U}u; u2++) {
+      let j = jb + ug * ${U}u + u2;
+      var hp = 0.0; if (p.step > 0u) { hp = Y[((tp * 2u + d) * p.b + row) * 256u + j]; }
+      let z = sig(G[g + j] + az[u2] + bR[d * 768u + j]);
+      let rg = sig(G[g + 256u + j] + ar[u2] + bR[d * 768u + 256u + j]);
+      let n = tanh(G[g + 512u + j] + rg * (an[u2] + bR[d * 768u + 512u + j]));
+      Y[((t * 2u + d) * p.b + row) * 256u + j] = (1.0 - z) * n + z * hp;
+    }
+  }
+}`;
+// code and dispatch size of a recurrence variant; cfg = { v5, v4, split, R, half, mode }
+export const stepCode = c => c.v5 ? STEP5(c.v5, c.half, c.mode) : c.v4 ? STEP4(c.R, c.half) : c.split ? STEP2(c.R, c.half) : STEP(c.R, c.half);
+export const stepDispatch = (c, b) => c.v5 ? [64 / c.v5, 2, 1] : [Math.ceil(b / c.R), 2, c.split && !c.v4 ? 4 : 1];
+export const KERNELS = { GEMM, GEMM4, STEP, STEP2, STEP4, STEP5 };
+
 
 const U = GPUBufferUsage;
 // float32 -> IEEE half bits (round to nearest even), packed into a Uint16Array
@@ -242,19 +302,21 @@ export class GpuBandit {
       const all = new Uint8Array(n); let o = 0; for (const b of chunks) { all.set(b, o); o += b.length; }
       return all;
     };
+    const tm = self.loadMs = { fetch: 0, sessions: [], weights: 0, total: performance.now() };
     self.plan = await get("plan.json", "json");
-    let done = 0; const bytes = [];
+    let done = 0; const bytes = [], tf = performance.now();
     for (const s of self.plan.segments) { const b = await get(s.file); bytes.push(b); done += b.length; onBytes?.(done); }
-    const wts = await get("gru_weights.bin"); onBytes?.(done + wts.length);
+    const wts = await get("gru_weights.bin"); onBytes?.(done + wts.length); tm.fetch = performance.now() - tf;
     onStatus?.("session");
     ort.env.webgpu.powerPreference = "high-performance";
     self.sessions = [];
     for (let i = 0; i < bytes.length; i++) {
       const seg = self.plan.segments[i], loc = {};
       for (const o of seg.out) loc[o] = seg.float[o] && o !== "stems" ? "gpu-buffer" : "cpu";
+      const ts = performance.now();
       try { self.sessions.push(await ort.InferenceSession.create(bytes[i], { executionProviders: ["webgpu"], graphOptimizationLevel: "all", preferredOutputLocation: loc })); }
       catch (e) { throw new StageError("session", `segment ${i}: ${String(e && e.message || e).slice(0, 100)}`, e); }
-      bytes[i] = null;
+      tm.sessions.push(+(performance.now() - ts).toFixed(0)); bytes[i] = null;
     }
     const dev = self.dev = ort.env.webgpu.device;
     if (!dev) throw new StageError("session", "WebGPU device not available");
@@ -271,7 +333,7 @@ export class GpuBandit {
     });
     const mod = code => dev.createShaderModule({ code });
     self.gemm = dev.createComputePipeline({ layout: "auto", compute: { module: mod(GEMM), entryPoint: "main" } });
-    self.mod = mod; self.steps = {}; self.R = 4; self.split = true; self.half = false; self.v4 = false; self.g4 = false;
+    self.mod = mod; self.steps = {}; self.R = 4; self.split = true; self.half = false; self.v4 = false; self.v5 = 0; self.g4 = false;
     self.uni = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
     self.G = null; self.yieldMs = 0; self.slice = 32;
     Object.assign(self, tune || {});   // measured choice for this device (tune.js), e.g. { v4, R, half, g4, slice }
@@ -284,9 +346,10 @@ export class GpuBandit {
     return self;
   }
 
-  stepPipe(R) { const H = this.half && this.dev.features.has("shader-f16"), k = R + (this.v4 ? "v" : this.split ? "s" : "") + (H ? "h" : ""); return this.steps[k] ||= this.dev.createComputePipeline({ layout: "auto", compute: { module: this.mod((this.v4 ? STEP4 : this.split ? STEP2 : STEP)(R, H)), entryPoint: "main" } }); }
+  stepPipe(R) { const H = this.half && this.dev.features.has("shader-f16"), k = this.v5 ? "t" + this.v5 + (H ? "h" : "") : R + (this.v4 ? "v" : this.split ? "s" : "") + (H ? "h" : ""); return this.steps[k] ||= this.dev.createComputePipeline({ layout: "auto", compute: { module: this.mod(stepCode({ v5: this.v5, v4: this.v4, split: this.split, R, half: H })), entryPoint: "main" } }); }
 
   gru(k, xt) {
+    if (this.v5 && xt.dims[1] !== 64) this.v5 = 0;   // the tiled kernel is written for 64 batch rows
     const R = this.R, step = this.stepPipe(R);
     const dev = this.dev, [seq, b] = xt.dims, rows = seq * b, w = this.w[k];
     const gSize = 2 * rows * 768 * 4;
@@ -300,7 +363,7 @@ export class GpuBandit {
       const u = dev.createBuffer({ size: seq * 256, usage: U.UNIFORM | U.COPY_DST }), sd = new Uint32Array(seq * 64);
       for (let s = 0; s < seq; s++) { sd[s * 64] = seq; sd[s * 64 + 1] = b; sd[s * 64 + 2] = s; }
       dev.queue.writeBuffer(u, 0, sd); this.stepBufs.set(skey, u); return u; })();
-    const gkey = k + "|" + skey + "|" + R + this.split + this.half + this.v4; let groups = perY.get(gkey);
+    const gkey = k + "|" + skey + "|" + R + this.split + this.half + this.v4 + this.v5; let groups = perY.get(gkey);
     if (!groups || groups.G !== this.G) {
       groups = []; groups.G = this.G;
       for (let s = 0; s < seq; s++) groups.push(dev.createBindGroup({ layout: step.getBindGroupLayout(0), entries: [
@@ -320,7 +383,7 @@ export class GpuBandit {
       enc = dev.createCommandEncoder(); pass = enc.beginComputePass(); pass.setPipeline(step);
       for (let s = s0; s < Math.min(seq, s0 + this.slice); s++) {
         pass.setBindGroup(0, groups[s]);
-        pass.dispatchWorkgroups(Math.ceil(b / R), 2, this.split && !this.v4 ? 4 : 1);
+        pass.dispatchWorkgroups(...stepDispatch({ v5: this.v5, v4: this.v4, split: this.split, R }, b));
       }
       pass.end(); dev.queue.submit([enc.finish()]);
     }

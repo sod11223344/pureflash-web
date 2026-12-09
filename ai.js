@@ -73,7 +73,7 @@ export async function load(ep, { onStatus, onBytes, threads, usePipeline = true,
 // channels: Float32Array[] at 48 kHz. Returns the same channels with the music taken out (speech + effects).
 // shard {k, n}: only every n-th (window, channel) job, starting at k, is computed and the raw sums are returned ({sum, weight} per channel):
 // several workers, each with its own GPU pipeline, then share one file (the page JS of one pipeline leaves the GPU idle part of the time).
-export async function removeMusic(engine, channels, { onProgress, signal, window: W = WINDOW, hop = W * 3 / 4, shard } = {}) {
+export async function removeMusic(engine, channels, { onProgress, signal, window: W = WINDOW, hop = W * 3 / 4, shard, stats } = {}) {
   const { ort, session } = engine, n = channels[0].length;
   const starts = []; for (let s = 0; s === 0 || s + hop < n; s += hop) starts.push(s);
   // dual-mono (both channels identical, common in old films and phone clips): the model runs once and the result is copied, same output for half the work
@@ -88,17 +88,17 @@ export async function removeMusic(engine, channels, { onProgress, signal, window
     const piece = new Float32Array(W); piece.set(channels[c].subarray(s, Math.min(n, s + W)));
     let peak = 0; for (let i = 0; i < piece.length; i++) { const v = Math.abs(piece[i]); if (v > peak) peak = v; }
     if (peak < 1e-5) return { s, c, frames: 0, run: Promise.resolve(null) };   // digital silence (-100 dB): nothing to separate
-    const { data, frames } = stft(piece);
+    const ts = performance.now(), { data, frames } = stft(piece); if (stats) stats.stft = (stats.stft || 0) + performance.now() - ts;
     return { s, c, frames, run: session.run({ spec: new ort.Tensor("float32", data, [1, 1, BINS, frames, 2]) }) };
   };
   let next = mine.length ? launch(mine[0]) : null;
   for (let k = 0; k < mine.length; k++) {
     if (signal?.aborted) { next?.run.catch(() => {}); throw new DOMException("cancelled", "AbortError"); }
-    const cur = next, res = await cur.run, { s, c, frames } = cur;
+    const tw = performance.now(), cur = next, res = await cur.run, { s, c, frames } = cur; if (stats) stats.wait = (stats.wait || 0) + performance.now() - tw;
     next = k + 1 < mine.length ? launch(mine[k + 1]) : null;
     if (!res) { const len0 = Math.min(W, n - s); for (let i = 0; i < len0; i++) weight[c][s + i] += fade[i]; step++; onProgress?.(step / mine.length); continue; }
     const out = res.stems.data, per = BINS * frames * 2;
-    const speech = istft(out.subarray(0, per), frames, W), sfx = istft(out.subarray(2 * per, 3 * per), frames, W);
+    const ti = performance.now(), speech = istft(out.subarray(0, per), frames, W), sfx = istft(out.subarray(2 * per, 3 * per), frames, W); if (stats) stats.istft = (stats.istft || 0) + performance.now() - ti;
     const len = Math.min(W, n - s);
     for (let i = 0; i < len; i++) { sum[c][s + i] += (speech[i] + sfx[i]) * fade[i]; weight[c][s + i] += fade[i]; }
     step++; onProgress?.(step / mine.length);
