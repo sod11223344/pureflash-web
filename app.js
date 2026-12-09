@@ -1,4 +1,5 @@
 import * as store from "./store.js";
+import * as dl from "./dl.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
 import { probe, checkSTFT } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
@@ -103,6 +104,52 @@ async function importLink(text) {
   } catch { toast(t("link_cors")); }
 }
 
+// ------------------------------------------------------------ links and downloads
+const dlRows = h("div", {});
+const fmtSpeed = b => b > 1048576 ? (b / 1048576).toFixed(1) + " MB/s" : Math.round(b / 1024) + " KB/s";
+function paintDownloads() {
+  dlRows.replaceChildren(...dl.list().map(j => {
+    const pct = j.total ? Math.round(100 * j.done / j.total) : 0;
+    return h("div", { className: "item" }, h("span", { className: "name" }, h("bdi", {}, j.name)),
+      h("span", { className: "tag" }, j.state === "error" ? t("dl_err_" + j.error) : `${t("dl_" + j.state)} ${j.total ? pct + "%" : size(j.done)}${j.state === "running" && j.speed ? " · " + fmtSpeed(j.speed) : ""}`),
+      j.state === "running" || j.state === "queued" ? h("button", { onclick: () => dl.pause(j.id) }, t("dl_pause")) : h("button", { onclick: () => dl.resume(j.id) }, t("dl_resume")),
+      h("button", { "aria-label": t("cancel"), onclick: () => dl.cancel(j.id) }, "✕"));
+  }));
+}
+dl.onChange(() => { paintDownloads(); paintTasks?.(); });
+window.addEventListener("pf-download-done", e => { toast(t("dl_done") + " " + e.detail.name); if (!location.hash.startsWith("#item")) render(); });
+
+const linkKeep = { value: "" }, linkOut = h("div", {});          // survives a re-render of the page
+let fromShare = (() => { const s = new URLSearchParams(location.search); return dl.findUrl([s.get("url"), s.get("text"), s.get("title")].filter(Boolean).join(" ")); })();
+function linkCard() {
+  const link = h("input", { type: "url", className: "grow", placeholder: "https://…", dir: "ltr", value: linkKeep.value, oninput: () => { linkKeep.value = link.value; } }), out = linkOut;
+  const go = async () => {
+    const url = dl.findUrl(link.value) || link.value.trim();
+    try { new URL(url); } catch { return toast(t("bad_link")); }
+    link.value = url; out.replaceChildren(dim(t("working")));
+    const i = await dl.info(url);
+    if (i.kind === "media") {
+      const room = await store.room();
+      out.replaceChildren(dim(`${i.type} · ${i.total ? size(i.total) : "?"} · ${i.ranges ? t("dl_resumable") : t("dl_noresume")}`),
+        h("div", { className: "row" }, h("button", { className: "primary", onclick: async () => {
+          if (room && i.total && room.quota - room.used < i.total * 1.05) return toast(t("no_room"));
+          if (!navigator.storage?.getDirectory || !globalThis.FileSystemFileHandle?.prototype.createWritable) return importLink(url);   // iPhone: plain streamed import
+          navigator.storage?.persist?.(); dl.add(url, i); out.replaceChildren(); link.value = "";
+        } }, t("dl_start"))));
+    } else if (i.kind === "platform") {
+      const rows = [];
+      if (i.thumb) rows.push(h("img", { src: i.thumb, alt: "", referrerPolicy: "no-referrer", style: "max-width:160px;border-radius:8px" }));
+      if (i.title) rows.push(h("div", {}, h("bdi", {}, i.title), i.author ? dim(i.author) : null));
+      rows.push(dim(t(i.limited || i.error ? "dl_platform_noinfo" : "dl_platform_info")), dim(t("dl_platform_limit")));
+      if (bridge.paired) rows.push(h("button", { className: "primary", onclick: () => importLink(url) }, t("dl_send_pc")));
+      out.replaceChildren(...rows);
+    } else out.replaceChildren(dim(t(i.kind === "blocked" ? "link_cors" : i.kind === "notmedia" ? "link_not_media" : "dl_http")));
+  };
+  if (fromShare) { const u = fromShare; fromShare = ""; link.value = linkKeep.value = u; setTimeout(go, 300); history.replaceState(null, "", location.pathname + location.hash); }
+  paintDownloads();
+  return card(h("h2", {}, t("link_title")), h("div", { className: "row" }, link, h("button", { onclick: go }, t("fetch"))), out, dlRows, dim(t("link_note")));
+}
+
 // ------------------------------------------------------------ pages
 function home() {
   const input = h("input", { type: "file", accept: "video/*,audio/*,.mkv", multiple: true, hidden: true, onchange: e => importFiles(e.target.files) });
@@ -114,9 +161,7 @@ function home() {
     drop.classList.toggle("over", ev === "dragover");
     if (ev === "drop") importFiles(e.dataTransfer.files);
   });
-  const link = h("input", { type: "url", className: "grow", placeholder: "https://…/video.mp4", dir: "ltr" });
-  return [h("h1", {}, t("home")), drop,
-    card(h("h2", {}, t("link_title")), h("div", { className: "row" }, link, h("button", { onclick: () => importLink(link.value) }, t("fetch"))), dim(t("link_note"))),
+  return [h("h1", {}, t("home")), drop, linkCard(),
     card(h("h2", {}, t("status_title")), h("table", {}, ...[["f_local", "works"], ["f_subs", "works"], ["f_audio", "limited"], ["f_pc", "with_pc"], ["f_ai", "limited"], ["f_platforms", "not_ready"]]
       .map(([f, s]) => h("tr", {}, h("td", {}, t(f)), h("td", { className: s === "works" ? "ok" : s === "not_ready" ? "bad" : "dim" }, t(s))))))];
 }
@@ -550,6 +595,10 @@ async function tasksPage() {
 async function paintTasks() {
   const list = $("#tasklist");
   if (!list) return;
+  const downloads = dl.list().map(j => card(h("div", { className: "row" }, h("span", { className: "grow" }, h("bdi", {}, j.name)),
+    h("span", { className: j.state === "error" ? "bad" : "dim" }, j.state === "error" ? t("dl_err_" + j.error) : t("dl_" + j.state) + (j.total ? " " + Math.round(100 * j.done / j.total) + "%" : "") + (j.speed ? " · " + fmtSpeed(j.speed) : "")),
+    j.state === "running" || j.state === "queued" ? h("button", { onclick: () => dl.pause(j.id) }, t("dl_pause")) : h("button", { onclick: () => dl.resume(j.id) }, t("dl_resume")), h("button", { onclick: () => dl.cancel(j.id) }, t("cancel"))),
+    h("progress", { max: 1, value: j.total ? j.done / j.total : 0 })));
   const mine = [...local.entries()].reverse().map(([id, j]) => card(
     h("div", { className: "row" }, h("span", { className: "grow" }, h("bdi", {}, j.title)),
       h("span", { className: j.error ? "bad" : j.done ? "ok" : "dim" }, j.error || (j.done ? t("done") : (j.stage ? t("stage_" + j.stage) + " · " : "") + Math.round(j.p * 100) + "%" + (j.eta ? ` · ${t("left")} ${clock(j.eta)}` : ""))),
@@ -571,7 +620,7 @@ async function paintTasks() {
       });
     } catch { await hello(); }
   }
-  list.replaceChildren(...(mine.length || theirs.length ? [...theirs, ...mine] : [card(dim(t("no_tasks")))]));
+  list.replaceChildren(...(mine.length || theirs.length || downloads.length ? [...downloads, ...theirs, ...mine] : [card(dim(t("no_tasks")))]));
 }
 
 function pairBox() {

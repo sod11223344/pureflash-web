@@ -56,13 +56,19 @@ export async function save(item, stream, onBytes, signal) {
 
 export async function file(item) {
   let blob;
+  if (item.where === "parts") {                                 // a resumable download: pieces on disk, joined lazily (no copy, no RAM)
+    const d = await opfsDir(), parts = [];
+    for (let i = 0; i < item.pieces; i++) parts.push(await (await d.getFileHandle(`${item.id}.${i}`)).getFile());
+    return new File(parts, item.name, { type: item.type });
+  }
   if (item.where === "opfs") blob = await (await (await opfsDir()).getFileHandle(item.id)).getFile();
   else blob = await tx("blobs", "readonly", s => s.get(item.id));
   return new File([blob], item.name, { type: item.type });
 }
 
 export async function remove(item) {
-  if (item.where === "opfs") await (await opfsDir())?.removeEntry(item.id).catch(() => {});
+  if (item.where === "parts") { const d = await opfsDir(); for (let i = 0; i < item.pieces; i++) await d?.removeEntry(`${item.id}.${i}`).catch(() => {}); }
+  else if (item.where === "opfs") await (await opfsDir())?.removeEntry(item.id).catch(() => {});
   else await tx("blobs", "readwrite", s => s.delete(item.id));
   await tx("items", "readwrite", s => s.delete(item.id));
 }

@@ -1,4 +1,13 @@
 const S = {
+  dl_start: ["تحميل إلى هذا الجهاز", "Download to this device"], dl_pause: ["إيقاف", "Pause"], dl_resume: ["استئناف", "Resume"], dl_done: ["اكتمل التحميل:", "Downloaded:"],
+  dl_queued: ["في الانتظار", "Queued"], dl_running: ["يحمّل", "Downloading"], dl_paused: ["متوقف", "Paused"], dl_done_: ["", ""],
+  dl_resumable: ["يدعم الاستئناف", "Resumable"], dl_noresume: ["بلا استئناف (الإيقاف يعيد من البداية)", "Not resumable (a stop restarts it)"],
+  dl_err_http: ["رفض الخادم الطلب", "The server refused"], dl_err_network: ["انقطع الاتصال", "Connection lost"], dl_err_space: ["لا توجد مساحة كافية", "Not enough space"], dl_err_range: ["الخادم لا يدعم الاستئناف", "No range support"], dl_err_storage: ["تعذّر التخزين", "Storage unavailable"], dl_err_: ["خطأ", "Error"],
+  dl_http: ["الرابط لا يردّ بملف وسائط", "The link does not return a media file"],
+  dl_platform_info: ["المعلومات أعلاه من واجهة oEmbed العامة للمنصة (العنوان والصورة فقط).", "Details above come from the platform's public oEmbed (title and picture only)."],
+  dl_platform_noinfo: ["هذه المنصة لا تتيح قراءة معلومات الرابط من متصفح آخر.", "This platform does not let another site read link details."],
+  dl_platform_limit: ["لا يمكن لصفحة ويب تحميل بثّ الفيديو من هذه المنصة (قيود CORS وشروط المنصة): حمّل المقطع بالوسائل التي تتيحها المنصة نفسها لمحتوى مسموح، ثم افتح الملف هنا، أو استخدم محرك الكمبيوتر إن كان مقترنًا.", "A web page cannot download video streams from this platform (CORS and the platform's terms). Save the clip by the means the platform allows for permitted content and open the file here, or use the computer engine if paired."],
+  dl_send_pc: ["إرسال إلى محرك الكمبيوتر", "Send to the computer engine"],
   asr_to_en: ["ترجم الكلام مباشرة إلى الإنجليزية (لأي لغة، ثم ترجمها للعربية)", "Translate speech straight to English (any language; then translate to Arabic)"],
   ab_play: ["مقارنة الأصلي والمعالج", "Compare original and processed"], ab_orig: ["الأصلي", "Original"], ab_proc: ["المعالج", "Processed"],
   mt_title: ["ترجمة إلى العربية (من الإنجليزية)", "Translate to Arabic (from English)"], mt_run: ["ترجمة الجمل بسياقها", "Translate sentences in context"], mt_job: ["الترجمة", "Translation"], mt_back: ["استعادة النص الأصلي", "Restore the original text"], no_cues: ["لا توجد ترجمة لتُترجم: فرّغ الكلام أو افتح ملف ترجمة", "No subtitles to translate: transcribe or open a subtitle file"],
