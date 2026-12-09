@@ -1,0 +1,227 @@
+// Device diagnostics: what this phone/computer can really do for PureFlash, measured here, without downloading the models.
+// Runs only small probes (a few MB at most, the 29 MB ONNX runtime is the only big file and is cached afterwards).
+// Every result is saved on the device so the same page can be run again after an OS update and compared.
+import { lang } from "./i18n.js";
+const L = (ar, en) => lang() === "en" ? en : ar;
+
+// numbers measured on the development PC (RTX-class GPU, 16 cores, Chrome) with this same page; used only to scale the estimates
+const REF = { gemm: 0, stepUs: 0, wasmLayerMs: 0, gpuEngineX: 3.86, wasmEngineX: 0.30 };
+Object.assign(REF, JSON.parse(localStorage.getItem("pf.diagref") || "null") || { gemm: 235, stepUs: 47, wasmLayerMs: 390 });
+
+const KEY = "pf.diag", CRASH = "pf.diag.run";
+const sizeMB = n => n >= 1 << 30 ? (n / (1 << 30)).toFixed(2) + " GiB" : Math.round(n / (1 << 20)) + " MiB";
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const GEMM_N = 1024;
+const GEMM = `
+@group(0) @binding(0) var<storage, read> A: array<f32>;
+@group(0) @binding(1) var<storage, read> B: array<f32>;
+@group(0) @binding(2) var<storage, read_write> C: array<f32>;
+var<workgroup> As: array<f32, 256>;
+var<workgroup> Bs: array<f32, 256>;
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let row = wg.y * 16u + li.y; let col = wg.x * 16u + li.x; var acc = 0.0;
+  for (var t = 0u; t < ${GEMM_N / 16}u; t++) {
+    As[li.y * 16u + li.x] = A[row * ${GEMM_N}u + t * 16u + li.x];
+    Bs[li.y * 16u + li.x] = B[(t * 16u + li.y) * ${GEMM_N}u + col];
+    workgroupBarrier();
+    for (var k = 0u; k < 16u; k++) { acc += As[li.y * 16u + k] * Bs[k * 16u + li.x]; }
+    workgroupBarrier();
+  }
+  C[row * ${GEMM_N}u + col] = acc;
+}`;
+// one recurrent step like the GRU layers: 64 rows x 256 inputs x 768 outputs, each step needs the previous one (so steps cannot overlap)
+const STEP = `
+@group(0) @binding(0) var<storage, read> R: array<f32>;
+@group(0) @binding(1) var<storage, read> hin: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hout: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  let b = g.x / 768u; let j = g.x % 768u; if (b >= 64u) { return; }
+  var s = 0.0;
+  for (var k = 0u; k < 256u; k++) { s += hin[b * 768u + k] * R[k * 768u + j]; }
+  hout[b * 768u + j] = tanh(s * 0.05);
+}`;
+
+export async function diagPage({ h, card, dim }) {
+  const R = { at: Date.now(), tests: {} }, out = h("div"), status = h("p", { className: "dim" });
+  const crashed = sessionStorage.getItem(CRASH);
+  if (crashed) { sessionStorage.removeItem(CRASH); localStorage.setItem("pf.diag.crash", JSON.stringify({ at: Date.now(), where: crashed })); }
+  const lastCrash = JSON.parse(localStorage.getItem("pf.diag.crash") || "null");
+  const row = (k, v, cls) => h("tr", {}, h("td", {}, k), h("td", { dir: "ltr", className: cls || "" }, String(v)));
+  const table = (title, rows) => card(h("h2", {}, title), h("table", {}, ...rows.map(r => row(...r))));
+  const show = (id, title, rows) => { const old = out.querySelector("#d-" + id), n = table(title, rows); n.id = "d-" + id; old ? old.replaceWith(n) : out.append(n); };
+  const save = () => { const all = JSON.parse(localStorage.getItem(KEY) || "[]").filter(x => x.at !== R.at); all.push(R); localStorage.setItem(KEY, JSON.stringify(all.slice(-6))); };
+  const mark = s => sessionStorage.setItem(CRASH, s), unmark = () => sessionStorage.removeItem(CRASH);
+  let adapter = null;
+
+  // ---------- 1. what the browser reports
+  async function info() {
+    const ua = navigator.userAgent, ver = (ua.match(/Version\/(\d+(?:\.\d+)*)/) || [])[1] || "", iosUA = (ua.match(/OS (\d+[_.]\d+(?:[_.]\d+)?)/) || [])[1]?.replace(/_/g, ".") || "";
+    const est = await navigator.storage?.estimate?.().catch(() => null);
+    const i = R.info = {
+      ua, safari: ver, iosInUA: iosUA, platform: navigator.platform, touch: navigator.maxTouchPoints, cores: navigator.hardwareConcurrency || 0, deviceMemory: navigator.deviceMemory || null,
+      isolated: !!globalThis.crossOriginIsolated, sab: typeof SharedArrayBuffer === "function", simd: typeof WebAssembly === "object",
+      webcodecsVideo: typeof VideoEncoder === "function", webcodecsAudio: typeof AudioEncoder === "function", opfs: !!navigator.storage?.getDirectory, battery: typeof navigator.getBattery === "function",
+      storage: est ? `${sizeMB(est.usage)} / ${sizeMB(est.quota)}` : "?", screen: `${screen.width}x${screen.height}@${devicePixelRatio}`,
+    };
+    const rows = [[L("إصدار Safari", "Safari version"), ver || "?"], [L("نظام iOS في الـUA (مجمّد في iOS 26+)", "iOS in UA (frozen on iOS 26+)"), iosUA || "—"], ["platform", i.platform + " · touch " + i.touch],
+      [L("أنوية / ذاكرة مُبلَّغ عنها", "cores / reported memory"), `${i.cores} / ${i.deviceMemory ?? L("غير مُعلَن (Safari لا يبلّغ)", "not reported (Safari hides it)")}`],
+      [L("معزول الأصل / SharedArrayBuffer (خيوط wasm)", "cross-origin isolated / SharedArrayBuffer (wasm threads)"), `${i.isolated} / ${i.sab}`],
+      ["WebCodecs video / audio", `${i.webcodecsVideo} / ${i.webcodecsAudio}`], ["OPFS", i.opfs], [L("تخزين", "storage"), i.storage], [L("واجهة البطارية", "Battery API"), i.battery ? "yes" : L("غير متاحة (لا قياس للبطارية/الحرارة في Safari)", "not available (no battery/thermal readout in Safari)")]];
+    try {
+      adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+      if (!navigator.gpu) rows.push(["WebGPU", L("غير متاح", "not available"), "bad"]);
+      else if (!adapter) rows.push(["WebGPU", L("لا يوجد محوّل", "no adapter"), "bad"]);
+      else {
+        const l = adapter.limits, f = [...adapter.features], inf = adapter.info || (await adapter.requestAdapterInfo?.().catch(() => null)) || {};
+        R.gpu = { features: f, limits: Object.fromEntries(["maxBufferSize", "maxStorageBufferBindingSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup", "maxComputeWorkgroupSizeX", "maxStorageBuffersPerShaderStage", "maxBindGroups", "maxComputeWorkgroupsPerDimension"].map(k => [k, l[k]])), info: { vendor: inf.vendor, architecture: inf.architecture, device: inf.device, description: inf.description } };
+        const need = 2 * 24064 * 768 * 4, ok = (c) => c ? "ok" : "bad";
+        rows.push(["WebGPU", L("متاح", "available"), "ok"], [L("الشريحة (كما يبلّغ المتصفح)", "GPU (as reported)"), `${inf.vendor || "?"} ${inf.architecture || ""} ${inf.description || ""}`.trim()],
+          ["shader-f16", f.includes("shader-f16"), f.includes("shader-f16") ? "ok" : ""], [L("ميزات", "features"), f.join(" ")],
+          ["maxBufferSize", sizeMB(l.maxBufferSize), ok(l.maxBufferSize >= need)], ["maxStorageBufferBindingSize", `${sizeMB(l.maxStorageBufferBindingSize)} (${L("المحرك يحتاج", "engine needs")} ${sizeMB(need)})`, ok(l.maxStorageBufferBindingSize >= need)],
+          ["maxComputeWorkgroupStorageSize", `${l.maxComputeWorkgroupStorageSize} (${L("يحتاج", "needs")} 16384)`, ok(l.maxComputeWorkgroupStorageSize >= 16384)], ["maxComputeInvocationsPerWorkgroup", `${l.maxComputeInvocationsPerWorkgroup} (${L("يحتاج", "needs")} 256)`, ok(l.maxComputeInvocationsPerWorkgroup >= 256)]);
+        R.gpu.engineLimitsOk = l.maxStorageBufferBindingSize >= need && l.maxBufferSize >= need && l.maxComputeWorkgroupStorageSize >= 16384 && l.maxComputeInvocationsPerWorkgroup >= 256;
+      }
+    } catch (e) { rows.push(["WebGPU", String(e.message || e), "bad"]); }
+    show("info", L("١. ما يبلّغ عنه المتصفح", "1. What the browser reports"), rows); save();
+  }
+
+  // ---------- 2. raw GPU speed
+  async function device(extra) {
+    const l = adapter.limits, want = { maxStorageBufferBindingSize: Math.min(l.maxStorageBufferBindingSize, 1 << 30), maxBufferSize: Math.min(l.maxBufferSize, 1 << 30) };
+    return adapter.requestDevice({ requiredLimits: want, requiredFeatures: extra && adapter.features.has("shader-f16") ? ["shader-f16"] : [] });
+  }
+  async function gpuBench() {
+    if (!adapter) return show("gpu", L("٢. سرعة كرت الشاشة", "2. GPU speed"), [["WebGPU", L("غير متاح", "not available"), "bad"]]);
+    const dev = await device(false); let lost = null; dev.lost.then(i => { lost = i.message || i.reason; });
+    const N = GEMM_N, bytes = N * N * 4, U = GPUBufferUsage, mk = (u, n = bytes) => dev.createBuffer({ size: n, usage: u });
+    const A = mk(U.STORAGE | U.COPY_DST), B = mk(U.STORAGE | U.COPY_DST), C = mk(U.STORAGE);
+    const rnd = new Float32Array(N * N); for (let i = 0; i < rnd.length; i++) rnd[i] = Math.random() - 0.5; dev.queue.writeBuffer(A, 0, rnd); dev.queue.writeBuffer(B, 0, rnd);
+    const gp = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: GEMM }), entryPoint: "main" } });
+    const gbg = dev.createBindGroup({ layout: gp.getBindGroupLayout(0), entries: [A, B, C].map((b, i) => ({ binding: i, resource: { buffer: b } })) });
+    const runGemm = async n => { const e = dev.createCommandEncoder(), p = e.beginComputePass(); p.setPipeline(gp); p.setBindGroup(0, gbg); for (let i = 0; i < n; i++) p.dispatchWorkgroups(N / 16, N / 16); p.end(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); };
+    await runGemm(2); const t0 = performance.now(); await runGemm(10); const gemm = 10 * 2 * N ** 3 / ((performance.now() - t0) / 1000) / 1e9;
+    // dependent steps
+    const Rb = mk(U.STORAGE | U.COPY_DST, 256 * 768 * 4), H0 = mk(U.STORAGE | U.COPY_DST, 64 * 768 * 4), H1 = mk(U.STORAGE, 64 * 768 * 4);
+    dev.queue.writeBuffer(Rb, 0, rnd.subarray(0, 256 * 768)); dev.queue.writeBuffer(H0, 0, rnd.subarray(0, 64 * 768));
+    const sp = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: STEP }), entryPoint: "main" } });
+    const bg = (a, b) => dev.createBindGroup({ layout: sp.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: Rb } }, { binding: 1, resource: { buffer: a } }, { binding: 2, resource: { buffer: b } }] }), g1 = bg(H0, H1), g2 = bg(H1, H0);
+    const runSteps = async () => { const e = dev.createCommandEncoder(), p = e.beginComputePass(); p.setPipeline(sp); for (let i = 0; i < 376; i++) { p.setBindGroup(0, i % 2 ? g2 : g1); p.dispatchWorkgroups(768); } p.end(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); };
+    await runSteps(); const t1 = performance.now(); for (let i = 0; i < 5; i++) await runSteps(); const layerMs = (performance.now() - t1) / 5, stepUs = layerMs * 1000 / 376;
+    [A, B, C, Rb, H0, H1].forEach(b => b.destroy()); dev.destroy();
+    R.tests.gpu = { gemmGflops: Math.round(gemm), stepUs: +stepUs.toFixed(1), layerMs: +layerMs.toFixed(1), lost };
+    show("gpu", L("٢. سرعة كرت الشاشة (بلا نماذج)", "2. GPU speed (no models)"), [[L("ضرب مصفوفات 1024 (fp32)", "1024 matmul (fp32)"), `${Math.round(gemm)} GFLOPS`], [L("خطوة متسلسلة (شبه GRU)", "dependent step (GRU-like)"), `${stepUs.toFixed(1)} µs`],
+      [L("طبقة 376 خطوة", "376-step layer"), `${layerMs.toFixed(1)} ms`], [L("فقدان الجهاز", "device lost"), lost || L("لا", "no"), lost ? "bad" : "ok"]]); save();
+  }
+
+  // ---------- 3. onnxruntime-web WebGPU with our first segment (2.3 MB)
+  async function ortGpu() {
+    const rows = [], base = new URL("models/seg2/", location.href).href;
+    try {
+      const t0 = performance.now(), { setupOrt } = await import("./ai.js"), ort = await setupOrt(1); rows.push([L("تحميل مكتبة ORT", "load ORT"), `${((performance.now() - t0) / 1000).toFixed(1)} s`]);
+      const plan = await (await fetch(base + "plan.json")).json(), seg = plan.segments[0], bytes = new Uint8Array(await (await fetch(base + seg.file)).arrayBuffer());
+      const loc = {}; for (const o of seg.out) loc[o] = seg.float[o] && o !== "stems" ? "gpu-buffer" : "cpu";
+      ort.env.webgpu.powerPreference = "high-performance";
+      const t1 = performance.now(), s = await ort.InferenceSession.create(bytes, { executionProviders: ["webgpu"], graphOptimizationLevel: "all", preferredOutputLocation: loc }); rows.push([L("إنشاء جلسة WebGPU (الجزء 0)", "create WebGPU session (segment 0)"), `${(performance.now() - t1).toFixed(0)} ms`, "ok"]);
+      const T = 376, x = new Float32Array(1025 * T * 2); for (let i = 0; i < x.length; i++) x[i] = (Math.random() - 0.5) * 0.1;
+      const feed = () => ({ spec: new ort.Tensor("float32", x, [1, 1, 1025, T, 2]) });
+      let r = await s.run(feed()); Object.values(r).forEach(t => t.dispose?.());
+      const t2 = performance.now(); r = await s.run(feed()); await 0; const ms = performance.now() - t2; Object.values(r).forEach(t => t.dispose?.());
+      const dev = ort.env.webgpu.device;
+      rows.push([L("تشغيل الجزء 0 (نافذة 4 ث)", "run segment 0 (4 s window)"), `${ms.toFixed(0)} ms`, "ok"], ["GPUDevice.adapterInfo", dev && "adapterInfo" in dev ? "yes" : L("غير موجود (يحتاج إصلاح ORT)", "missing (needs ORT workaround)"), dev && "adapterInfo" in dev ? "ok" : "bad"],
+        [L("حدود الجهاز التي استخدمها ORT", "device limits ORT got"), dev ? `buffer ${sizeMB(dev.limits.maxBufferSize)} · binding ${sizeMB(dev.limits.maxStorageBufferBindingSize)}` : "?"]);
+      R.tests.ort = { ok: true, runMs: Math.round(ms), adapterInfo: dev && "adapterInfo" in dev };
+    } catch (e) { rows.push([L("فشل", "failed"), String(e.message || e).slice(0, 300), "bad"]); R.tests.ort = { ok: false, error: String(e.message || e).slice(0, 300) }; }
+    show("ort", L("٣. ONNX Runtime + WebGPU (أول جزء من المحرك)", "3. ONNX Runtime + WebGPU (first engine segment)"), rows); save();
+  }
+
+  // ---------- 4. the same layer on wasm (the fallback path)
+  async function wasm() {
+    const rows = [];
+    try {
+      const { setupOrt } = await import("./ai.js"), ort = await setupOrt(); rows.push([L("خيوط wasm", "wasm threads"), ort.env.wasm.numThreads]);
+      const s = await ort.InferenceSession.create(new URL("models/diag/gru_op_376.onnx", location.href).href, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
+      const b = 64, x = new Float32Array(376 * b * 128); for (let i = 0; i < x.length; i++) x[i] = Math.random() - 0.5;
+      const feed = () => ({ [s.inputNames[0]]: new ort.Tensor("float32", x, [376, b, 128]) });
+      await s.run(feed()); const t0 = performance.now(); await s.run(feed()); const ms = performance.now() - t0;
+      R.tests.wasm = { layerMs: Math.round(ms), threads: ort.env.wasm.numThreads };
+      rows.push([L("طبقة GRU واحدة (376 خطوة، دفعة 64)", "one GRU layer (376 steps, batch 64)"), `${Math.round(ms)} ms`], [L("نافذة كاملة ≈ ١٦ طبقة", "full window ≈ 16 layers"), `${(16 * ms / 1000).toFixed(1)} s ${L("لكل 4 ثوانٍ أحادية", "per 4 s mono")}`]);
+    } catch (e) { rows.push([L("فشل", "failed"), String(e.message || e).slice(0, 300), "bad"]); R.tests.wasm = { ok: false, error: String(e.message || e).slice(0, 300) }; }
+    show("wasm", L("٤. مسار WASM (بديل بلا WebGPU)", "4. WASM path (fallback without WebGPU)"), rows); save();
+  }
+
+  // ---------- 5. memory ramps (can reload the page on iPhone: the progress is kept and reported afterwards)
+  async function memory() {
+    const rows = [], ok = [];
+    for (const mb of [128, 256, 512, 768, 1024]) {
+      mark(`wasm memory ${mb} MB`);
+      try { const pages = mb * 16; const m = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: !!globalThis.crossOriginIsolated }); new Uint8Array(m.buffer)[mb * 1048576 - 1] = 1; ok.push(mb); }
+      catch { break; }
+      await wait(50);
+    }
+    unmark(); rows.push([L("ذاكرة wasm مشتركة", "shared wasm memory"), ok.length ? `${ok[ok.length - 1]} MB ✓` : "✕", ok.length ? "ok" : "bad"]);
+    let gpuOk = 0;
+    if (adapter) {
+      const dev = await device(false), bufs = [], step = 64, cap = 1280, U = GPUBufferUsage;
+      try {
+        for (let mb = step; mb <= cap; mb += step) {
+          mark(`gpu buffers ${mb} MB`); dev.pushErrorScope("out-of-memory");
+          const b = dev.createBuffer({ size: step << 20, usage: U.STORAGE | U.COPY_DST }); bufs.push(b);
+          const e = dev.createCommandEncoder(); e.clearBuffer(b); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone();
+          const err = await dev.popErrorScope(); if (err) break; gpuOk = mb;
+        }
+      } catch { /* stops */ }
+      bufs.forEach(b => b.destroy()); dev.destroy(); unmark();
+      rows.push([L("مخزّنات GPU (بخطوة 64 MB حتى 1.25 GB)", "GPU buffers (64 MB steps up to 1.25 GB)"), `${gpuOk} MB ✓`, gpuOk >= 1216 ? "ok" : "bad"]);
+    }
+    rows.push([L("المحرك (مقيس على الكمبيوتر)", "engine (measured on the PC)"), L("مخزّنات GPU: 198 MB بعد التحميل، قمة 1124 MB أثناء نافذة 4 ث؛ أكبر مخزن 148 MB؛ + نحو 0.3 GB للجافاسكربت وwasm. إجمالي ≈ 1.5 GB. تنهي iOS عملية الصفحة عند ≈ 2 GB (1.5 GB ناعمة) حسب تقارير", "GPU buffers: 198 MB after load, peak 1124 MB during a 4 s window; largest buffer 148 MB; plus about 0.3 GB JS/wasm. Total ≈ 1.5 GB. iOS ends the page process at about 2 GB (1.5 GB soft) according to reports")]);
+    R.tests.memory = { wasmMB: ok[ok.length - 1] || 0, gpuMB: gpuOk }; show("mem", L("٥. حدود الذاكرة", "5. Memory limits"), rows); save();
+  }
+
+  // ---------- 6. sustained load (thermal throttling shows as falling throughput)
+  async function sustained() {
+    if (!adapter) return;
+    const dev = await device(false), N = GEMM_N, U = GPUBufferUsage, bytes = N * N * 4, mk = u => dev.createBuffer({ size: bytes, usage: u });
+    const A = mk(U.STORAGE | U.COPY_DST), B = mk(U.STORAGE | U.COPY_DST), C = mk(U.STORAGE); const rnd = new Float32Array(N * N).fill(0.01); dev.queue.writeBuffer(A, 0, rnd); dev.queue.writeBuffer(B, 0, rnd);
+    const gp = dev.createComputePipeline({ layout: "auto", compute: { module: dev.createShaderModule({ code: GEMM }), entryPoint: "main" } });
+    const bgp = dev.createBindGroup({ layout: gp.getBindGroupLayout(0), entries: [A, B, C].map((b, i) => ({ binding: i, resource: { buffer: b } })) });
+    const series = [], T = 45, t0 = performance.now(); let last = t0, done = 0;
+    while (performance.now() - t0 < T * 1000) {
+      const e = dev.createCommandEncoder(), p = e.beginComputePass(); p.setPipeline(gp); p.setBindGroup(0, bgp); for (let i = 0; i < 8; i++) p.dispatchWorkgroups(N / 16, N / 16); p.end(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); done += 8;
+      const now = performance.now(); if (now - last >= 5000) { series.push(Math.round(done * 2 * N ** 3 / ((now - last) / 1000) / 1e9)); done = 0; last = now; status.textContent = `${Math.round((now - t0) / 1000)} / ${T} s · ${series.at(-1)} GFLOPS`; }
+    }
+    [A, B, C].forEach(b => b.destroy()); dev.destroy();
+    const drop = series.length > 1 ? Math.round(100 * (1 - series.at(-1) / series[0])) : 0;
+    R.tests.sustained = { series, dropPct: drop }; show("hot", L("٦. حمل مستمر 45 ثانية", "6. 45 s sustained load"), [["GFLOPS / 5 s", series.join(" → ")], [L("هبوط الأداء (مؤشر على الحرارة)", "throughput drop (thermal proxy)"), `${drop}%`, drop > 25 ? "bad" : "ok"], [L("بطارية/حرارة", "battery/heat"), L("لا يقيسهما Safari: راقب نسبة البطارية يدويًا قبل/بعد", "Safari cannot read them: note the battery % by hand before/after")]]); save(); status.textContent = "";
+  }
+
+  // ---------- 7. estimate and comparison
+  function estimate() {
+    const g = R.tests.gpu, w = R.tests.wasm, rows = [];
+    if (g) { const f = Math.min(g.gemmGflops / REF.gemm, REF.stepUs / g.stepUs); rows.push([L("المحرك على WebGPU (تقدير)", "WebGPU engine (estimate)"), `${(REF.gpuEngineX * f).toFixed(2)}× ${L("من زمن الصوت", "real time")}`, f >= 0.25 ? "ok" : "bad"]); R.estimate = { gpuX: +(REF.gpuEngineX * f).toFixed(2) }; }
+    if (w && w.layerMs) { const x = REF.wasmEngineX * REF.wasmLayerMs / w.layerMs; rows.push([L("مسار WASM (تقدير)", "WASM path (estimate)"), `${x.toFixed(2)}×`]); (R.estimate ||= {}).wasmX = +x.toFixed(2); }
+    rows.push([L("ملاحظة", "note"), L("تقدير بقياس نسبي إلى كمبيوتر التطوير؛ ليس ضمانًا. التجربة الفعلية على 20 ثانية من فيلم هي الحكم.", "Relative to the development PC; not a guarantee. A real 20 s clip is the final test.")]);
+    show("est", L("٧. تقدير السرعة", "7. Speed estimate"), rows);
+    const all = JSON.parse(localStorage.getItem(KEY) || "[]");
+    if (all.length > 1) {
+      const a = all.at(-2), b = all.at(-1), pick = r => ({ Safari: r.info?.safari, GEMM: r.tests?.gpu?.gemmGflops, "step µs": r.tests?.gpu?.stepUs, "wasm layer ms": r.tests?.wasm?.layerMs, "ORT": r.tests?.ort?.ok, "wasm MB": r.tests?.memory?.wasmMB, "GPU MB": r.tests?.memory?.gpuMB, "drop %": r.tests?.sustained?.dropPct, "est GPU×": r.estimate?.gpuX });
+      const pa = pick(a), pb = pick(b); show("cmp", L("٨. مقارنة بالتشغيل السابق", "8. Compared with the previous run"), Object.keys(pb).map(k => [k, `${pa[k] ?? "—"}  →  ${pb[k] ?? "—"}`]));
+    }
+    save();
+  }
+
+  const run = (fn, label) => async e => { const b = e.target; b.disabled = true; status.textContent = label; try { await fn(); } catch (err) { status.textContent = String(err.message || err); } b.disabled = false; if (fn !== sustained) status.textContent = ""; estimate(); };
+  const safe = async () => { await info(); await gpuBench(); await ortGpu(); await wasm(); };
+  const copy = () => { navigator.clipboard?.writeText(JSON.stringify(R, null, 1)); status.textContent = L("نُسخ التقرير", "Report copied"); };
+  await info();
+  return [h("h1", {}, L("تشخيص الجهاز", "Device diagnostics")),
+    card(dim(L("يقيس هذا الجهاز فعليًا دون تنزيل النماذج. الاختبارات الآمنة تنزّل نحو 5 ميجابايت فقط (ومكتبة التشغيل 29 ميجابايت مرة واحدة). تُحفَظ النتائج لتقارنها بعد تحديث النظام.", "Measures this device for real without downloading the models. The safe tests fetch about 5 MB (plus the 29 MB runtime once). Results are saved so you can compare after an OS update.")),
+      lastCrash ? h("p", { className: "bad" }, L("آخر مرة انتهت الصفحة (انهيار/إعادة تحميل) أثناء: ", "Last time the page died during: ") + lastCrash.where) : null,
+      h("div", { className: "row" },
+        h("button", { className: "primary", onclick: run(safe, L("جارٍ القياس…", "Measuring…")) }, L("١–٤ اختبارات آمنة", "1–4 safe tests")),
+        h("button", { onclick: run(memory, L("اختبار الذاكرة…", "Memory test…")) }, L("٥ حدود الذاكرة (قد تعيد تحميل الصفحة)", "5 memory limits (may reload the page)")),
+        h("button", { onclick: run(sustained, L("حمل مستمر…", "Sustained load…")) }, L("٦ حمل 45 ثانية", "6 45 s load")),
+        h("button", { onclick: copy }, L("نسخ التقرير", "Copy report"))), status),
+    out];
+}

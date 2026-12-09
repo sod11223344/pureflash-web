@@ -1,6 +1,7 @@
 import * as store from "./store.js";
 import * as dl from "./dl.js";
 import { editorPage } from "./editor.js";
+import { diagPage } from "./diag.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
 import { probe, checkSTFT } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
@@ -721,6 +722,7 @@ async function settings() {
         catch (e) { check.textContent = String(e.message || e); }
       } }, t("run_check")), check),
     speedCard(),
+    card(h("h2", {}, lang() === "en" ? "Device diagnostics" : "تشخيص الجهاز"), dim(lang() === "en" ? "Measure WebGPU, memory and speed on this device without downloading the models; compare before and after a system update." : "قياس WebGPU والذاكرة والسرعة على هذا الجهاز دون تنزيل النماذج، ومقارنته قبل التحديث وبعده."), h("a", { href: "#diag", className: "btn" }, lang() === "en" ? "Open" : "فتح")),
     diagCard(),
     card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
 }
@@ -831,7 +833,7 @@ async function render() {
   nav(page);
   clearInterval(timer);
   if (current) { current.video.pause(); URL.revokeObjectURL(current.url); current = null; }
-  const pages = { home, editor: () => editorPage({ h, card, dim, toast, t, size, download, runClean, paintTasks, local }), library, tasks: tasksPage, settings, item: () => itemPage(id) };
+  const pages = { home, editor: () => editorPage({ h, card, dim, toast, t, size, download, runClean, paintTasks, local }), library, tasks: tasksPage, settings, diag: () => diagPage({ h, card, dim }), item: () => itemPage(id) };
   let nodes;
   try { nodes = await (pages[page] || home)(); }
   catch (e) { nodes = [card(h("p", { className: "bad" }, String(e.message || e)))]; }

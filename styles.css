@@ -64,3 +64,8 @@ button,select,input,a,.card{touch-action:manipulation;-webkit-tap-highlight-colo
 
 .cue.ov{border-inline-start:3px solid var(--accent,#f5c518)}
 .ovmark{color:var(--accent,#f5c518);font-weight:700;align-self:center;cursor:help}
+
+.card table{width:100%;table-layout:fixed}
+.card td{overflow-wrap:anywhere;vertical-align:top}
+.card td:first-child{width:46%}
+.card .row{flex-wrap:wrap}
