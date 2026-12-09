@@ -123,7 +123,7 @@ async function run(j) {
     if (!j.ranges) { j.done = 0; j.pieces = 0; }                                  // without Range support a stop means starting over
     while (!j.total || j.done < j.total) {
       const from = j.done, to = j.total ? Math.min(j.total, from + tune.piece) - 1 : null;
-      const r = await (j.via ? api("/api/media", j.url, { Range: `bytes=${from}-${to ?? ""}`, }) : fetch(j.url, { signal: j.abort.signal, referrerPolicy: "no-referrer", credentials: "omit", headers: j.ranges ? { Range: `bytes=${from}-${to ?? ""}` } : {} }));
+      let r; try { r = await (j.via ? api("/api/media", j.url, { Range: `bytes=${from}-${to ?? ""}`, }) : fetch(j.url, { signal: j.abort.signal, referrerPolicy: "no-referrer", credentials: "omit", headers: j.ranges ? { Range: `bytes=${from}-${to ?? ""}` } : {} })); } catch (e) { if (e.name === "TypeError" && !j.via && j.done === 0) { j.via = true; continue; } throw e; }   // no CORS from the site itself: go through the Worker (media only)
       if (!r.ok) throw Object.assign(new Error("HTTP " + r.status), { code: "http" });
       if (j.ranges && r.status !== 206) throw Object.assign(new Error("range"), { code: "range" });
       const h = await d.getFileHandle(`${j.id}.${j.pieces}`, { create: true }), w = await h.createWritable();
