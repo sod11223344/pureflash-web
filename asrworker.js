@@ -63,7 +63,7 @@ addEventListener("message", async ({ data }) => {
     const opt = { return_timestamps: true, chunk_length_s: 30, stride_length_s: 5, task: "transcribe" };
     if (data.lang) opt.language = data.lang;
     const t0 = performance.now(), out = await asr(data.audio, opt);
-    const cues = (out.chunks || []).map(c => ({ start: (c.timestamp[0] ?? 0) + data.offset, end: (c.timestamp[1] ?? c.timestamp[0] + 2) + data.offset, text: c.text.trim() })).filter(c => c.text && !/^[BLANK_AUDIO]$/.test(c.text));
+    const cues = (out.chunks || []).map(c => ({ start: (c.timestamp[0] ?? 0) + data.offset, end: (c.timestamp[1] ?? c.timestamp[0] + 2) + data.offset, text: c.text.trim() })).filter(c => c.text && c.text !== "[BLANK_AUDIO]");
     say({ type: "done", id: data.id, cues, took: (performance.now() - t0) / 1000 });
   } catch (e) { say({ type: "error", id: data.id, stage: "model", message: String(e && e.message || e).slice(0, 200) }); }
 });
