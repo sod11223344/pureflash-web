@@ -377,6 +377,29 @@ function modelsCard() {
   return card(h("h2", {}, t("mdl_title")), dim(t("mdl_base")), state, bar, h("div", { className: "row" }, get, del), h("label", { className: "chk" }, pick, " " + t("mdl_use")));
 }
 
+// high-quality translation model: optional download (about 306 MB) from this site, kept in the browser, used only when switched on
+function mtBigCard() {
+  const en = lang() === "en", state = h("p", { className: "dim" }), bar = h("progress", { max: 306e6, value: 0, style: "width:100%;display:none" }), pick = h("input", { type: "checkbox" });
+  const get = h("button", { className: "primary" }, en ? "Download (about 306 MB)" : "تنزيل (نحو 306 MB)"), del = h("button", {}, en ? "Delete" : "حذف");
+  const paint = async () => {
+    const m = await import("./mtbig.js"), have = await m.have();
+    get.hidden = have; del.hidden = !have; pick.disabled = !have; pick.checked = have && localStorage.getItem("pf.mtbig") === "1";
+    state.textContent = have ? (en ? "Downloaded. The light model is used unless the box below is ticked." : "منزَّل. يُستخدم النموذج الخفيف ما لم تفعّل الخيار أدناه.") : (en ? "Not downloaded. Downloads only when you press the button; the light model keeps working." : "غير منزَّل. لا يُنزَّل إلا بضغطك على الزر، ويبقى النموذج الخفيف يعمل.");
+  };
+  pick.onchange = () => { localStorage.setItem("pf.mtbig", pick.checked ? "1" : "0"); toast(t("done")); };
+  get.onclick = async () => {
+    if (!confirm(en ? "Download about 306 MB from this site and keep it on this device?" : "تنزيل نحو 306 MB من هذا الموقع وحفظها على هذا الجهاز؟")) return;
+    const est = await navigator.storage?.estimate?.().catch(() => null);
+    if (est && est.quota - est.usage < 700e6) return toast(t("mdl_space"));
+    get.disabled = true; bar.value = 0; bar.style.display = ""; navigator.storage?.persist?.();
+    try { let n = 0; await (await import("./mtbig.js")).download(k => { n += k; bar.value = n; }); toast(t("done")); } catch (e) { toast(String(e.message || e).slice(0, 120)); }
+    bar.style.display = "none"; get.disabled = false; paint();
+  };
+  del.onclick = async () => { await (await import("./mtbig.js")).remove(); localStorage.setItem("pf.mtbig", "0"); asrWorker?.terminate(); asrWorker = null; toast(t("done")); paint(); };
+  paint();
+  return card(h("h2", {}, en ? "High-quality translation (English to Arabic)" : "ترجمة عالية الجودة (إنجليزي إلى عربي)"), dim(en ? "opus-mt-tc-big-en-ar (CC-BY-4.0): better on human references (chrF +4 to +7) and on dialogue context, about twice as slow, about 0.9 GB of memory while translating. Never loaded together with the light model." : "opus-mt-tc-big-en-ar (CC-BY-4.0): أفضل على المراجع البشرية (chrF بزيادة 4 إلى 7) وفي سياق الحوار، وأبطأ نحو مرتين، ونحو 0.9 GB من الذاكرة أثناء الترجمة. لا يُحمَّل مع النموذج الخفيف معًا."), state, bar, h("div", { className: "row" }, get, del), h("label", { className: "chk" }, pick, " " + (en ? "Use it for translation" : "استخدمه في الترجمة")));
+}
+
 function asrCard(item, video) {
   const langs = [["ar", "العربية"], ["en", "English"], ["fr", "Français"], ["es", "Español"], ["de", "Deutsch"], ["it", "Italiano"], ["tr", "Türkçe"], ["ru", "Русский"], ["ja", "日本語"], ["zh", "中文"]];
   const lang = h("select", {}, h("option", { value: "" }, t("auto")), ...langs.map(([v, l]) => h("option", { value: v }, l)));
@@ -455,6 +478,9 @@ function mtCard(item) {
     local.set(id, job); toast(t("working"));
     let stage = "model";
     try {
+      // high-quality model: only when downloaded and switched on, and only if it fits (the light model is the fallback)
+      let big = localStorage.getItem("pf.mtbig") === "1" && await (await import("./mtbig.js")).have();
+      if (big) { const mem = await import("./memguard.js"), g = await mem.check(900, heldMB()); if (!g.ok) { big = false; toast(t("mem_low").replace("{u}", g.used).replace("{l}", g.limit)); } }
       asrWorker ||= new Worker("asrworker.js", { type: "module" });
       ctl.signal.addEventListener("abort", () => { asrWorker?.terminate(); asrWorker = null; });
       // numbers are swapped for [1], [2]... before translating and put back afterwards: the small model otherwise rewrites them ("9.30" -> "30/9")
@@ -472,7 +498,7 @@ function mtCard(item) {
           else if (m.type === "mt-done") ok(m.texts);
           else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
         };
-        w.postMessage({ type: "mt", id, texts });
+        w.postMessage({ type: "mt", id, texts, big });
       });
       units.forEach((u, k) => {
         if (!res[k]) return;                                            // the model failed or looped on this sentence: the source text stays
@@ -725,6 +751,7 @@ async function settings() {
     speedCard(),
     card(h("h2", {}, lang() === "en" ? "Device diagnostics" : "تشخيص الجهاز"), dim(lang() === "en" ? "Measure WebGPU, memory and speed on this device without downloading the models; compare before and after a system update." : "قياس WebGPU والذاكرة والسرعة على هذا الجهاز دون تنزيل النماذج، ومقارنته قبل التحديث وبعده."), h("a", { href: "#diag", className: "btn" }, lang() === "en" ? "Open" : "فتح")),
     winCard(),
+    mtBigCard(),
     diagCard(),
     card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
 }

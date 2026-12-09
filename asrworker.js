@@ -44,7 +44,7 @@ async function freeOthers(keep) {
 async function load(threads, name = "whisper-base", remote = false) {
   const ort = await setupOrt(threads);
   const { pipeline, env } = await import("./vendor/whisper/transformers.web.min.js");
-  env.allowLocalModels = !remote; env.allowRemoteModels = !!remote; env.useBrowserCache = !!remote;   // Small comes from huggingface.co on request and is kept in the browser cache
+  env.useCustomCache = false; env.allowLocalModels = !remote; env.allowRemoteModels = !!remote; env.useBrowserCache = !!remote;   // Small comes from huggingface.co on request and is kept in the browser cache
   env.localModelPath = new URL("models/whisper/", location.href).href;
   const seen = {};
   return pipeline("automatic-speech-recognition", remote ? "Xenova/" + name : name, {
@@ -53,19 +53,30 @@ async function load(threads, name = "whisper-base", remote = false) {
   });
 }
 
-let mt = null, mtPending = null;
-async function loadMt(threads) {
+let mt = null, mtPending = null, mtKind = null;   // one translation model in memory: the light one (built in) or the high-quality one (downloaded on request)
+async function loadMt(threads, big) {
+  if (mt && mtKind !== (big ? "big" : "light")) { try { await mt.dispose?.(); } catch {} mt = null; mtPending = null; }
   const ort = await setupOrt(threads);
   const { pipeline, env } = await import("./vendor/whisper/transformers.web.min.js");
   env.allowLocalModels = true; env.allowRemoteModels = false; env.useBrowserCache = false;
-  env.localModelPath = new URL("models/whisper/", location.href).href;
-  return pipeline("translation", "opus-mt-en-ar", { device: "wasm", dtype: { encoder_model: "q8", decoder_model_merged: "q8" } });
+  const opt = { device: "wasm", dtype: { encoder_model: "q8", decoder_model_merged: "q8" } };
+  mtKind = big ? "big" : "light";
+  if (big) {
+    const m = await import("./mtbig.js");
+    if (!(await m.have())) throw new Error("high-quality translation model not downloaded");
+    env.useCustomCache = true; env.customCache = await m.customCache(); env.localModelPath = m.ROOT;
+    return pipeline("translation", m.NAME, opt);
+  }
+  env.useCustomCache = false; env.localModelPath = new URL("models/whisper/", location.href).href;
+  return pipeline("translation", "opus-mt-en-ar", opt);
 }
 
 addEventListener("message", async ({ data }) => {
   if (data.type === "mt") {                                   // English -> Arabic, a list of sentences
     try {
-      if (!mt) { say({ type: "stage", stage: "model" }); mt ||= await (mtPending ||= loadMt(data.threads)); }
+      const kind = data.big ? "big" : "light"; if (mt && mtKind !== kind) { try { await mt.dispose?.(); } catch {} mt = null; mtPending = null; }
+      if (!mt) { say({ type: "stage", stage: "model" }); mt ||= await (mtPending ||= loadMt(data.threads, data.big)); }
+      const PRE = data.big ? ">>ara<< " : "", M = async (s, o) => { const r = await mt([PRE + s], o); if (data.big && !/[()]/.test(s)) for (const x of r) x.translation_text = x.translation_text.replace(/\(([^()]*)\)/g, "$1"); return r; };   // the big model puts names in brackets: removed when the source has none
       say({ type: "stage", stage: "process" });
       const out = []; 
       const words = s => s.split(/\s+/).filter(Boolean).length;
@@ -82,13 +93,13 @@ addEventListener("message", async ({ data }) => {
         if (words(src) <= 2 && !/\[\d+\]/.test(src)) {
           const q = SHORT[key]; if (q) { out.push(q + (/[?]$/.test(src) && !q.endsWith("؟") ? "؟" : "")); continue; }
           // not in the list: translate it, but only trust a short, clean answer (the model invents text for one or two words); otherwise the source stays
-          const r = (await mt([src], { num_beams: 4, max_new_tokens: 24 }))[0].translation_text;
+          const r = (await M(src, { num_beams: 4, max_new_tokens: 24 }))[0].translation_text;
           out.push(r && !bad(src, r) && r.length <= 4 * src.length + 8 && words(r) <= 5 ? r : ""); continue;
         }
-        let tr = (await mt([src], data.opts || { num_beams: 2, max_new_tokens: 200 }))[0].translation_text;
+        let tr = (await M(src, data.opts || { num_beams: 2, max_new_tokens: 200 }))[0].translation_text;
         if (bad(src, tr)) {
-          tr = (await mt([src], { num_beams: 1, max_new_tokens: 200 }))[0].translation_text;
-          if (bad(src, tr)) { tr = ""; mt = null; mtPending = null; mt = await (mtPending = loadMt(data.threads)); }   // a rejected sentence leaves the model in a bad state: load it again
+          tr = (await M(src, { num_beams: 1, max_new_tokens: 200 }))[0].translation_text;
+          if (bad(src, tr)) { tr = ""; mt = null; mtPending = null; mt = await (mtPending = loadMt(data.threads, data.big)); }   // a rejected sentence leaves the model in a bad state: load it again
         }
         out.push(tr); if (i % 4 === 3 || i === data.texts.length - 1) say({ type: "progress", p: (i + 1) / data.texts.length });
       }
