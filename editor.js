@@ -298,7 +298,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
   }
   const stopAll = () => vids.forEach(m => { m.v.pause(); m.a?.pause(); });
   async function frame(seeking) {
-    const lay = layout(P); if (!lay.length) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 960, 540); return paintClock(); }
+    const lay = layout(P); if (!lay.length) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 960, 540); ctx.fillStyle = "#888"; ctx.font = "32px sans-serif"; ctx.textAlign = "center"; ctx.fillText(L("اختر ملفًا من «إضافة» ثم اضغط «إضافة مقطع»", "Pick a file under Add, then press Add clip"), 480, 280); ctx.textAlign = "start"; return paintClock(); }
     now = Math.max(0, Math.min(now, total(P) - 0.001)); const act = active(lay, now), layers = [], ids = new Set(act.map(o => o.c.id));
     for (const [id, m] of vids) if (!ids.has(id)) { if (!m.v.paused) m.v.pause(); m.a?.pause(); }
     for (const o of act) {

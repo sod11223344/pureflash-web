@@ -179,15 +179,23 @@ async function library() {
     const saved = await importStream(i.title + (i.kind === "audio" ? ".m4a" : ".mp4"), kind, r.body, +r.headers.get("content-length") || 0);
     if (saved) { saved.remote = i.id; await store.put(saved); render(); }
   };
-  return [h("h1", {}, t("library")), theirs.length ? card(h("h2", {}, t("pc_library")), ...theirs.map(i => h("div", { className: "item" },
-    h("span", { className: "name" }, h("bdi", {}, i.title)), h("span", { className: "tag" }, size(i.size)), h("button", { onclick: fetchBack(i) }, t("bring_here"))))) : null,
-    card(items.length ? items.map(i => h("div", { className: "item" },
+  const en = document.documentElement.lang === "en", box = h("div"), usage = dim(""), list = h("div");
+  const row = i => h("div", { className: "item" },
     h("a", { href: "#item/" + i.id, className: "btn" }, t("open")),
     h("span", { className: "name" }, h("bdi", {}, i.name)),
     h("span", { className: "tag" }, size(i.size)),
-    h("button", { "aria-label": t("delete"), onclick: async () => { if (confirm(t("delete_q"))) { await store.remove(i); render(); } } }, "✕"))) : dim(t("empty")))];
+    h("button", { "aria-label": en ? "Rename" : "إعادة تسمية", title: en ? "Rename" : "إعادة تسمية", onclick: async () => { const n = prompt(en ? "New name" : "الاسم الجديد", i.name); if (n && n.trim() && n.trim() !== i.name) { i.name = n.trim(); await store.put(i); paint(); } } }, "✎"),
+    h("button", { "aria-label": t("delete"), onclick: async () => { if (confirm(t("delete_q"))) { await store.remove(i); render(); } } }, "✕"));
+  const find = h("input", { type: "search", placeholder: en ? "Search the library" : "بحث في المكتبة", oninput: () => paint(), style: "width:100%" });
+  const paint = () => { const q = find.value.trim().toLowerCase(); list.replaceChildren(...items.filter(i => !q || i.name.toLowerCase().includes(q)).map(row)); if (q && !list.children.length) list.append(dim(en ? "No match" : "لا نتيجة")); };
+  const libTools = () => [find, usage];
+  paint();
+  navigator.storage?.estimate?.().then(e => { if (e?.quota) usage.textContent = (en ? "Stored here: " : "المخزَّن في هذا المتصفح: ") + size(e.usage || 0) + (en ? " of about " : " من نحو ") + size(e.quota) + (en ? ` · ${items.length} items` : ` · ${items.length} عنصرًا`); }).catch(() => {});
+  return [h("h1", {}, t("library")), theirs.length ? card(h("h2", {}, t("pc_library")), ...theirs.map(i => h("div", { className: "item" },
+    h("span", { className: "name" }, h("bdi", {}, i.title)), h("span", { className: "tag" }, size(i.size)), h("button", { onclick: fetchBack(i) }, t("bring_here"))))) : null,
+    items.length ? card(...libTools()) : null,
+    card(items.length ? [list] : dim(t("empty")))];
 }
-
 async function itemPage(id, tab = "subs") {
   const item = await store.get(id);
   if (!item) return [h("h1", {}, t("library")), card(dim(t("empty")))];
@@ -416,7 +424,10 @@ function asrCard(item, video) {
       if (!(total > 0)) throw new Error(t("pick_range"));
       asrWorker ||= new Worker("asrworker.js", { type: "module" });
       ctl.signal.addEventListener("abort", () => { asrWorker?.terminate(); asrWorker = null; });
-      for (let at = 0; at < total - 1; at += STEP) {
+      // a transcription that was cut short (page closed, battery, error) keeps what it had: the next run offers to continue from there
+      let from0 = 0;
+      if (item.asr && item.asr.at > 0 && item.asr.at < total - 1 && confirm((document.documentElement.lang === "en" ? "Continue the interrupted transcription from " : "استئناف التفريغ المتوقف من الدقيقة ") + (item.asr.at / 60).toFixed(1) + (document.documentElement.lang === "en" ? " min?" : "؟"))) { from0 = item.asr.at; cues.push(...item.asr.cues); }
+      for (let at = from0; at < total - 1; at += STEP) {
         if (ctl.signal.aborted) throw new DOMException("cancelled", "AbortError");
         stage = "decode";
         const got = await extract(file, at, Math.min(STEP, total - at), { onStage: s => { stage = s; } }), audio = toMono16k(got.channels);
@@ -432,12 +443,12 @@ function asrCard(item, video) {
           };
           w.postMessage({ type: "asr", id, audio, offset: at, lang: lang.value || null, task: toEn.checked ? "translate" : "transcribe", ...asrModel() }, [audio.buffer]);
         });
-        cues.push(...res.cues);
+        cues.push(...res.cues); item.asr = { at: at + STEP, cues: cues.slice() }; await store.put(item).catch(() => {});
         job.p = Math.min(1, (at + STEP) / total); job.stage = "process";
         job.eta = (performance.now() - t0) / 1000 / job.p * (1 - job.p); paintTasks();
       }
       const clean = cues.filter((c, i) => !(i >= 2 && c.text === cues[i - 1].text && c.text === cues[i - 2].text));   // a repeating loop on silence is dropped
-      item.cues = clean.sort((x, y) => x.start - y.start); await store.put(item);
+      item.cues = clean.sort((x, y) => x.start - y.start); delete item.asr; await store.put(item);
       job.done = true; log("process", "asr done", { cues: clean.length, seconds: +((performance.now() - t0) / 1000).toFixed(1), audio: Math.round(total) });
       toast(t("loaded_n").replace("{n}", clean.length));
     } catch (e) {
@@ -455,7 +466,7 @@ function sentenceUnits(cues) {
   cues.forEach((c, i) => {
     if (cur.length && (cur.length >= 4 || c.start - cues[cur[cur.length - 1]].end > 1)) { units.push(cur); cur = []; }
     cur.push(i);
-    if (/[.!?…؟]["')\]]*$/.test(c.text.trim()) && !/(?:Mr|Mrs|Ms|Dr|Prof)\.$/i.test(c.text.trim())) { units.push(cur); cur = []; }
+    if (/[.!?…؟。！？](["')\]」』])*$/.test(c.text.trim()) && !/(?:Mr|Mrs|Ms|Dr|Prof)\.$/i.test(c.text.trim())) { units.push(cur); cur = []; }
   });
   if (cur.length) units.push(cur);
   return units;
@@ -470,9 +481,20 @@ function splitByWeight(text, weights) {
   });
   return out;
 }
+// source language of a transcript, from the text itself: Japanese by script, Italian/English by common words (null = English or unknown)
+const IT_W = new Set("il lo la le gli un una che di è non per sono ho ma con del della questo questa anche come più mi ti si cosa fare molto perché quando dove siamo hai ha era essere tutto niente ciao grazie".split(" "));
+const EN_W = new Set("the and is are was you that this with for have not what but they his her from there will would about just it's i'm don't".split(" "));
+function detectSrc(cues) {
+  const s = cues.map(c => c.orig ?? c.text).join(" "), n = s.replace(/\s/g, "").length || 1;
+  if ((s.match(/[぀-ヿ一-鿿]/g) || []).length > 0.2 * n) return "ja";
+  if ((s.match(/[؀-ۿ]/g) || []).length > 0.5 * n) return "ar";
+  const w = s.toLowerCase().match(/[a-zàèéìòù']+/g) || [], it = w.filter(x => IT_W.has(x)).length, en = w.filter(x => EN_W.has(x)).length;
+  return it >= 3 && it > en * 1.2 ? "it" : null;
+}
 function mtCard(item) {
   const btn = h("button", { className: "primary", onclick: async () => {
     if (!item.cues.length) return toast(t("no_cues"));
+    const srcLang = detectSrc(item.cues); if (srcLang === "ar") return toast(document.documentElement.lang === "en" ? "The text is already Arabic" : "النص عربي أصلًا");
     btn.disabled = true;
     const id = "mt" + Date.now(), ctl = new AbortController(), job = { title: t("mt_job") + " · " + item.name, p: 0, abort: ctl };
     local.set(id, job); toast(t("working"));
@@ -498,7 +520,7 @@ function mtCard(item) {
           else if (m.type === "mt-done") ok(m.texts);
           else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
         };
-        w.postMessage({ type: "mt", id, texts, big });
+        w.postMessage({ type: "mt", id, texts, big, pivot: srcLang === "ja" || srcLang === "it" ? srcLang : null });
       });
       units.forEach((u, k) => {
         if (!res[k]) return;                                            // the model failed or looped on this sentence: the source text stays

@@ -74,6 +74,23 @@ async function loadMt(threads, big) {
 addEventListener("message", async ({ data }) => {
   if (data.type === "mt") {                                   // English -> Arabic, a list of sentences
     try {
+      let texts = data.texts, base = 0;
+      if (data.pivot) {                                            // Japanese / Italian: translated to English first (Xenova/opus-mt-XX-en, fetched once and kept in the browser cache), then English -> Arabic
+        if (mt) { try { await mt.dispose?.(); } catch {} mt = null; mtPending = null; }
+        say({ type: "stage", stage: "model" });
+        await setupOrt(data.threads); const { pipeline, env } = await import("./vendor/whisper/transformers.web.min.js");
+        env.useCustomCache = false; env.allowLocalModels = false; env.allowRemoteModels = true; env.useBrowserCache = true;
+        const pv = await pipeline("translation", "Xenova/opus-mt-" + data.pivot + "-en", { device: "wasm", dtype: { encoder_model: "q8", decoder_model_merged: "q8" } });
+        say({ type: "stage", stage: "process" });
+        const lp = x => /(.{6,}?)/.test(x) || /(\S+)(\s+){3,}/.test(x), en = [];
+        for (let i = 0; i < texts.length; i++) {
+          const src = texts[i]; let r = "";
+          if (src.trim()) { r = (await pv([src], { num_beams: 2, max_new_tokens: 200 }))[0].translation_text; if (!r || lp(r) || r.length > 8 * src.length + 60) { r = (await pv([src], { num_beams: 1, max_new_tokens: 120 }))[0].translation_text; if (!r || lp(r)) r = ""; } }
+          en.push(r); if (i % 4 === 3 || i === texts.length - 1) say({ type: "progress", p: 0.4 * (i + 1) / texts.length });
+        }
+        try { await pv.dispose?.(); } catch {}
+        texts = en; base = 0.4;
+      }
       const kind = data.big ? "big" : "light"; if (mt && mtKind !== kind) { try { await mt.dispose?.(); } catch {} mt = null; mtPending = null; }
       if (!mt) { say({ type: "stage", stage: "model" }); mt ||= await (mtPending ||= loadMt(data.threads, data.big)); }
       const PRE = data.big ? ">>ara<< " : "", M = async (s, o) => { const r = await mt([PRE + s], o); if (data.big && !/[()]/.test(s)) for (const x of r) x.translation_text = x.translation_text.replace(/\(([^()]*)\)/g, "$1"); return r; };   // the big model puts names in brackets: removed when the source has none
@@ -88,8 +105,9 @@ addEventListener("message", async ({ data }) => {
       // one sentence at a time: a batch pads the short sentences and the small model then produces junk for them
       // one or two words: the small model invents text for them (and the junk then leaks into the next sentences), so common ones come from a list and the rest keep the source
       const SHORT = { yes: "نعم", yeah: "نعم", no: "لا", okay: "حسنًا", ok: "حسنًا", thanks: "شكرًا", "thank you": "شكرًا لك", hello: "مرحبًا", hi: "مرحبًا", hey: "مرحبًا", bye: "وداعًا", goodbye: "وداعًا", please: "من فضلك", sorry: "آسف", "i'm sorry": "أنا آسف", what: "ماذا؟", why: "لماذا؟", really: "حقًا؟", sure: "بالتأكيد", right: "صحيح", wait: "انتظر", stop: "توقف", "come on": "هيا", oh: "آه", wow: "واو", "good morning": "صباح الخير", "good night": "تصبح على خير", "excuse me": "عفوًا", "of course": "بالطبع" };
-      for (let i = 0; i < data.texts.length; i++) {
-        const src = data.texts[i], key = src.toLowerCase().replace(/[^\p{L}' ]/gu, "").trim();
+      for (let i = 0; i < texts.length; i++) {
+        const src = texts[i], key = src.toLowerCase().replace(/[^\p{L}' ]/gu, "").trim();
+        if (!src.trim()) { out.push(""); continue; }
         if (words(src) <= 2 && !/\[\d+\]/.test(src)) {
           const q = SHORT[key]; if (q) { out.push(q + (/[?]$/.test(src) && !q.endsWith("؟") ? "؟" : "")); continue; }
           // not in the list: translate it, but only trust a short, clean answer (the model invents text for one or two words); otherwise the source stays
@@ -101,7 +119,7 @@ addEventListener("message", async ({ data }) => {
           tr = (await M(src, { num_beams: 1, max_new_tokens: 200 }))[0].translation_text;
           if (bad(src, tr)) { tr = ""; mt = null; mtPending = null; mt = await (mtPending = loadMt(data.threads, data.big)); }   // a rejected sentence leaves the model in a bad state: load it again
         }
-        out.push(tr); if (i % 4 === 3 || i === data.texts.length - 1) say({ type: "progress", p: (i + 1) / data.texts.length });
+        out.push(tr); if (i % 4 === 3 || i === texts.length - 1) say({ type: "progress", p: base + (1 - base) * (i + 1) / texts.length });
       }
       say({ type: "mt-done", id: data.id, texts: out });
     } catch (e) { say({ type: "error", id: data.id, stage: "model", message: String(e && e.message || e).slice(0, 200) }); }
