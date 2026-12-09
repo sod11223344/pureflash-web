@@ -277,7 +277,9 @@ function aiPanel(item, video, localUrl) {
 let worker = null;
 async function deviceCard(item, video) {
   const caps = await probe();
-  const ep = caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
+  // measured on a 16-core PC (4 s window): wasm 1/2/4/8 threads 18.0/10.1/6.3/5.1 s, WebGPU 5.9 s. With an isolated page and enough cores the threaded
+  // CPU engine is the faster and the lighter on memory; otherwise WebGPU; otherwise single-thread wasm.
+  const ep = caps.threads && caps.wasm && caps.cores >= 6 ? "wasm" : caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
   const secs = h("select", {}, ...[10, 20, 30].map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
   const result = h("div");
   const run = h("button", { className: "primary", disabled: !ep, onclick: async () => {

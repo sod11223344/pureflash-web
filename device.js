@@ -27,7 +27,7 @@ export async function probe() {
     }
   } catch { /* stays false */ }
   // the engine a local model would use here
-  r.engine = r.webgpu ? "webgpu" : r.simd && r.threads ? "wasm-simd-threads" : r.simd ? "wasm-simd" : "none";
+  r.engine = r.threads && r.simd && r.cores >= 6 ? "wasm-simd-threads" : r.webgpu ? "webgpu" : r.simd && r.threads ? "wasm-simd-threads" : r.simd ? "wasm-simd" : "none";
   return r;
 }
 
