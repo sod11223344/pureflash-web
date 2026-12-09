@@ -1,4 +1,5 @@
 const S = {
+  ov_tip: ["أصوات متداخلة في هذا السطر: قد ينقص النص صوت الشخص الأضعف، راجعه.", "Overlapping voices on this line: the quieter speaker may be missing, please check."],
   tmp_clean: ["تنظيف الملفات المؤقتة العالقة", "Clean leftover temporary files"], tmp_none: ["لا توجد ملفات عالقة.", "No leftover files."], tmp_confirm: ["حذف {n} ملفًا مؤقتًا ({s}) لا ينتمي إلى مكتبتك؟", "Delete {n} temporary files ({s}) that belong to no library item?"],
   mdl_ios: ["على الآيفون يُجرَّب بحذر ويُعطَّل تلقائيًا إن تعطّلت الصفحة.", "On iPhone it is tried carefully and switched off automatically if the page crashes."], mdl_space: ["لا توجد مساحة تخزين كافية (يلزم نحو 450 ميجابايت).", "Not enough free storage (about 450 MB needed)."],
   update_ready: ["إصدار جديد جاهز", "A new version is ready"], update_now: ["تحديث الآن", "Update now"],

@@ -213,7 +213,7 @@ function subsPanel(item, video) {
     rows.replaceChildren(...item.cues.slice(0, 400).map((c, i) => {
       const time = key => h("input", { value: clock(c[key]) + stamp(c[key]).slice(8), dir: "ltr", inputMode: "numeric", "aria-label": t(key),
         onchange: e => { const v = seconds(e.target.value); if (v !== null) { c[key] = v; save(); } else e.target.value = stamp(c[key]); } });
-      return h("div", { className: "cue" }, time("start"), time("end"),
+      return h("div", { className: "cue" + (c.ov ? " ov" : "") }, time("start"), time("end"), c.ov ? h("span", { className: "ovmark", title: t("ov_tip"), "aria-label": t("ov_tip") }, "⇄") : null,
         h("textarea", { value: c.text, dir: "auto", rows: 1, onfocus: () => { video.currentTime = c.start + 0.01; }, oninput: e => { c.text = e.target.value; save(); } }),
         h("button", { "aria-label": t("delete"), onclick: () => { item.cues.splice(i, 1); save(); draw(); } }, "✕"));
     }), item.cues.length > 400 ? dim(t("first_400")) : "");
