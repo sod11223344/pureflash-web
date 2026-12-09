@@ -14,7 +14,7 @@ addEventListener("message", async ({ data }) => {
     if (data.tune && engine.session.gb) Object.assign(engine.session.gb, data.tune);
     stage = "process"; say({ type: "stage", stage });
     const t0 = performance.now();
-    const clean = await ai.removeMusic(engine, data.channels, { hop: data.hop || undefined, shard: data.shard, signal: { get aborted() { return cancelled; } }, onProgress: p => say({ type: "progress", p }) });
+    const clean = await ai.removeMusic(engine, data.channels, { window: data.window || undefined, hop: data.hop || undefined, shard: data.shard, signal: { get aborted() { return cancelled; } }, onProgress: p => say({ type: "progress", p }) });
     if (data.shard) say({ type: "done", raw: clean, took: (performance.now() - t0) / 1000 }, [...clean.sum, ...clean.weight].map(c => c.buffer));
     else say({ type: "done", prof: { ...engine.session.gb?.prof, ...engine.prof }, channels: clean, took: (performance.now() - t0) / 1000 }, clean.map(c => c.buffer));
   } catch (e) {

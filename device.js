@@ -4,6 +4,17 @@ import { stft, istft, testSignal, BINS } from "./stft.js";
 // smallest module using a SIMD instruction
 const SIMD = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
 
+// Seconds of audio per separation window. Measured on 12 cinematic scenes with the real engine (GPU buffers peak / SI-SDR vs speech+effects):
+// 4 s 1124 MB / 9.7 dB, 3 s 906 MB / 16.0 dB, 2 s 601 MB / 11.0 dB. Phones and low-memory devices use 2 s (iOS ends a page near 1.5-2 GB), everything else keeps 4 s.
+// A person can force 2, 3 or 4 in Settings.
+export const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+export function windowSeconds(r) {
+  const forced = +localStorage.getItem("pf.win");
+  if (forced === 2 || forced === 3 || forced === 4) return forced;
+  const small = r.ios || (r.memoryHint && r.memoryHint <= 4) || (r.webgpu && r.gpuBuffer && r.gpuBuffer < 1 << 29 && r.mobile);
+  return small ? 2 : 4;
+}
+
 export async function probe() {
   const r = {
     secure: isSecureContext,
@@ -26,8 +37,11 @@ export async function probe() {
       r.gpuF16 = adapter.features.has("shader-f16");
     }
   } catch { /* stays false */ }
-  // the engine a local model would use here
-  r.engine = r.threads && r.simd && r.cores >= 6 ? "wasm-simd-threads" : r.webgpu ? "webgpu" : r.simd && r.threads ? "wasm-simd-threads" : r.simd ? "wasm-simd" : "none";
+  r.ios = isIOS();
+  r.mobile = r.ios || /Android/.test(navigator.userAgent);
+  r.winSec = windowSeconds(r);
+  // the engine a local model would use here (phones: WebGPU first, the wasm GRU path is about 0.3x real time even on a 16-core PC)
+  r.engine = r.mobile && r.webgpu ? "webgpu" : r.threads && r.simd && r.cores >= 6 ? "wasm-simd-threads" : r.webgpu ? "webgpu" : r.simd && r.threads ? "wasm-simd-threads" : r.simd ? "wasm-simd" : "none";
   return r;
 }
 

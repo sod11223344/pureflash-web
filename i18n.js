@@ -80,7 +80,7 @@ const S = {
   storage: ["التخزين", "Storage"], used: ["المستخدم", "Used"], unknown: ["غير معروف", "Unknown"], storage_note: ["قد يمسح المتصفح بياناته عند امتلاء الجهاز، فاحتفظ بملفاتك الأصلية.", "A browser may clear its data when the device fills up: keep your originals."],
   device: ["قدرات هذا الجهاز", "This device"], run_check: ["فحص حساب الطيف", "Check the spectrogram maths"], max_error: ["أكبر خطأ", "largest error"], round_trip: ["ذهاب وإياب", "round trip"],
   cap_secure: ["اتصال آمن", "Secure context"], cap_webgpu: ["WebGPU", "WebGPU"], cap_wasm: ["WebAssembly", "WebAssembly"], cap_simd: ["SIMD", "SIMD"], cap_threads: ["خيوط متعددة", "Threads"],
-  cap_webcodecs: ["WebCodecs", "WebCodecs"], cap_opfs: ["تخزين OPFS", "OPFS storage"], cap_serviceWorker: ["العمل دون إنترنت", "Offline use"], cap_recorder: ["تسجيل الفيديو", "Video re-recording"], cap_cores: ["أنوية المعالج", "CPU cores"], cap_engine: ["المحرك المناسب", "Suitable engine"],
+  cap_webcodecs: ["WebCodecs", "WebCodecs"], cap_opfs: ["تخزين OPFS", "OPFS storage"], cap_serviceWorker: ["العمل دون إنترنت", "Offline use"], cap_recorder: ["تسجيل الفيديو", "Video re-recording"], cap_cores: ["أنوية المعالج", "CPU cores"], cap_engine: ["المحرك المناسب", "Suitable engine"], cap_win: ["نافذة فصل الموسيقى (توفير الذاكرة على الجوال)", "Separation window (memory-safe on phones)"],
   privacy: ["الخصوصية", "Privacy"], privacy_note: ["لا تتبّع ولا حساب ولا خادم خارجي. ملفاتك تبقى في متصفحك، أو تنتقل إلى كمبيوترك أنت إن اقترنت به.", "No tracking, no account, no outside server. Files stay in your browser, or go to your own computer if you pair it."],
 };
 export const lang = () => document.documentElement.lang === "en" ? "en" : "ar";

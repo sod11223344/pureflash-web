@@ -2,6 +2,7 @@
 // Runs only small probes (a few MB at most, the 29 MB ONNX runtime is the only big file and is cached afterwards).
 // Every result is saved on the device so the same page can be run again after an OS update and compared.
 import { lang } from "./i18n.js";
+import { windowSeconds, isIOS } from "./device.js";
 const L = (ar, en) => lang() === "en" ? en : ar;
 
 // numbers measured on the development PC (RTX-class GPU, 16 cores, Chrome) with this same page; used only to scale the estimates
@@ -71,19 +72,22 @@ export async function diagPage({ h, card, dim }) {
       ["WebCodecs video / audio", `${i.webcodecsVideo} / ${i.webcodecsAudio}`], ["OPFS", i.opfs], [L("تخزين", "storage"), i.storage], [L("واجهة البطارية", "Battery API"), i.battery ? "yes" : L("غير متاحة (لا قياس للبطارية/الحرارة في Safari)", "not available (no battery/thermal readout in Safari)")]];
     try {
       adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
-      if (!navigator.gpu) rows.push(["WebGPU", L("غير متاح", "not available"), "bad"]);
+      const ios = isIOS(), vNum = parseFloat(ver) || 0;
+      if (!navigator.gpu) rows.push(["WebGPU", L("غير متاح", "not available"), "bad"], ...(ios ? [[L("تفعيل تجريبي", "experimental switch"), L("في iOS 18: الإعدادات ← التطبيقات ← Safari ← متقدّم ← Feature Flags ← WebGPU ثم أعد تشغيل Safari. تجريبي وغير مضمون؛ شغّل هذه الصفحة بعده قبل أي تحديث. تأكد من المسار على جهازك فقد يختلف.", "iOS 18: Settings > Apps > Safari > Advanced > Feature Flags > WebGPU, then restart Safari. Experimental and not guaranteed: run this page afterwards, before any update. The path may differ on your device.")]] : []));
       else if (!adapter) rows.push(["WebGPU", L("لا يوجد محوّل", "no adapter"), "bad"]);
       else {
         const l = adapter.limits, f = [...adapter.features], inf = adapter.info || (await adapter.requestAdapterInfo?.().catch(() => null)) || {};
         R.gpu = { features: f, limits: Object.fromEntries(["maxBufferSize", "maxStorageBufferBindingSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup", "maxComputeWorkgroupSizeX", "maxStorageBuffersPerShaderStage", "maxBindGroups", "maxComputeWorkgroupsPerDimension"].map(k => [k, l[k]])), info: { vendor: inf.vendor, architecture: inf.architecture, device: inf.device, description: inf.description } };
         const need = 2 * 24064 * 768 * 4, ok = (c) => c ? "ok" : "bad";
-        rows.push(["WebGPU", L("متاح", "available"), "ok"], [L("الشريحة (كما يبلّغ المتصفح)", "GPU (as reported)"), `${inf.vendor || "?"} ${inf.architecture || ""} ${inf.description || ""}`.trim()],
+        rows.push(["WebGPU", L("متاح", "available") + (ios && vNum && vNum < 26 ? L(" (تجريبي: Safari أقدم من 26)", " (experimental: Safari older than 26)") : ""), "ok"], [L("الشريحة (كما يبلّغ المتصفح)", "GPU (as reported)"), `${inf.vendor || "?"} ${inf.architecture || ""} ${inf.description || ""}`.trim()],
           ["shader-f16", f.includes("shader-f16"), f.includes("shader-f16") ? "ok" : ""], [L("ميزات", "features"), f.join(" ")],
           ["maxBufferSize", sizeMB(l.maxBufferSize), ok(l.maxBufferSize >= need)], ["maxStorageBufferBindingSize", `${sizeMB(l.maxStorageBufferBindingSize)} (${L("المحرك يحتاج", "engine needs")} ${sizeMB(need)})`, ok(l.maxStorageBufferBindingSize >= need)],
           ["maxComputeWorkgroupStorageSize", `${l.maxComputeWorkgroupStorageSize} (${L("يحتاج", "needs")} 16384)`, ok(l.maxComputeWorkgroupStorageSize >= 16384)], ["maxComputeInvocationsPerWorkgroup", `${l.maxComputeInvocationsPerWorkgroup} (${L("يحتاج", "needs")} 256)`, ok(l.maxComputeInvocationsPerWorkgroup >= 256)]);
         R.gpu.engineLimitsOk = l.maxStorageBufferBindingSize >= need && l.maxBufferSize >= need && l.maxComputeWorkgroupStorageSize >= 16384 && l.maxComputeInvocationsPerWorkgroup >= 256;
       }
     } catch (e) { rows.push(["WebGPU", String(e.message || e), "bad"]); }
+    const ws = windowSeconds({ ios: isIOS(), memoryHint: navigator.deviceMemory, webgpu: !!adapter, gpuBuffer: adapter?.limits.maxStorageBufferBindingSize, mobile: isIOS() || /Android/.test(ua) });
+    rows.push([L("نافذة الفصل التلقائية", "automatic separation window"), `${ws} s (${L("ذاكرة الرسوميات للمحرك ≈", "engine graphics memory ≈")} ${ws === 2 ? "0.6" : ws === 3 ? "0.9" : "1.1"} GB)`]);
     show("info", L("١. ما يبلّغ عنه المتصفح", "1. What the browser reports"), rows); save();
   }
 
@@ -211,7 +215,8 @@ export async function diagPage({ h, card, dim }) {
     save();
   }
 
-  const run = (fn, label) => async e => { const b = e.target; b.disabled = true; status.textContent = label; try { await fn(); } catch (err) { status.textContent = String(err.message || err); } b.disabled = false; if (fn !== sustained) status.textContent = ""; estimate(); };
+  const heavy = new Set(["memory", "sustained"]);
+  const run = (fn, label) => async e => { if (heavy.has(fn.name) && !confirm(L("هذا اختبار ثقيل: قد يبطئ الجهاز أو يعيد تحميل الصفحة. تابع؟", "This is a heavy test: it may slow the device or reload the page. Continue?"))) return; const b = e.target; b.disabled = true; status.textContent = label; try { await fn(); } catch (err) { status.textContent = String(err.message || err); } b.disabled = false; if (fn !== sustained) status.textContent = ""; estimate(); };
   const safe = async () => { await info(); await gpuBench(); await ortGpu(); await wasm(); };
   const copy = () => { navigator.clipboard?.writeText(JSON.stringify(R, null, 1)); status.textContent = L("نُسخ التقرير", "Report copied"); };
   await info();

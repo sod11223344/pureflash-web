@@ -73,19 +73,19 @@ export async function load(ep, { onStatus, onBytes, threads, usePipeline = true 
 // channels: Float32Array[] at 48 kHz. Returns the same channels with the music taken out (speech + effects).
 // shard {k, n}: only every n-th (window, channel) job, starting at k, is computed and the raw sums are returned ({sum, weight} per channel):
 // several workers, each with its own GPU pipeline, then share one file (the page JS of one pipeline leaves the GPU idle part of the time).
-export async function removeMusic(engine, channels, { onProgress, signal, hop = HOP, shard } = {}) {
+export async function removeMusic(engine, channels, { onProgress, signal, window: W = WINDOW, hop = W * 3 / 4, shard } = {}) {
   const { ort, session } = engine, n = channels[0].length;
   const starts = []; for (let s = 0; s === 0 || s + hop < n; s += hop) starts.push(s);
   // dual-mono (both channels identical, common in old films and phone clips): the model runs once and the result is copied, same output for half the work
   const dual = channels.length === 2 && (() => { const [x, y] = channels; for (let i = 0; i < n; i++) if (Math.abs(x[i] - y[i]) > 1e-5) return false; return true; })();
   const jobs = []; for (const s of starts) for (let c = 0; c < (dual ? 1 : channels.length); c++) jobs.push([s, c]);
   const mine = shard ? jobs.filter((_, i) => i % shard.n === shard.k) : jobs;
-  const fade = Float32Array.from({ length: WINDOW }, (_, i) => Math.sin(Math.PI * (i + 0.5) / WINDOW) ** 2);
+  const fade = Float32Array.from({ length: W }, (_, i) => Math.sin(Math.PI * (i + 0.5) / W) ** 2);
   const sum = channels.map(() => new Float32Array(n)), weight = channels.map(() => new Float32Array(n));
   let step = 0;
   // the next window goes to the GPU before the CPU finishes the previous one (inverse STFT + overlap-add), so the two overlap in time
   const launch = ([s, c]) => {
-    const piece = new Float32Array(WINDOW); piece.set(channels[c].subarray(s, Math.min(n, s + WINDOW)));
+    const piece = new Float32Array(W); piece.set(channels[c].subarray(s, Math.min(n, s + W)));
     let peak = 0; for (let i = 0; i < piece.length; i++) { const v = Math.abs(piece[i]); if (v > peak) peak = v; }
     if (peak < 1e-5) return { s, c, frames: 0, run: Promise.resolve(null) };   // digital silence (-100 dB): nothing to separate
     const { data, frames } = stft(piece);
@@ -96,10 +96,10 @@ export async function removeMusic(engine, channels, { onProgress, signal, hop = 
     if (signal?.aborted) { next?.run.catch(() => {}); throw new DOMException("cancelled", "AbortError"); }
     const cur = next, res = await cur.run, { s, c, frames } = cur;
     next = k + 1 < mine.length ? launch(mine[k + 1]) : null;
-    if (!res) { const len0 = Math.min(WINDOW, n - s); for (let i = 0; i < len0; i++) weight[c][s + i] += fade[i]; step++; onProgress?.(step / mine.length); continue; }
+    if (!res) { const len0 = Math.min(W, n - s); for (let i = 0; i < len0; i++) weight[c][s + i] += fade[i]; step++; onProgress?.(step / mine.length); continue; }
     const out = res.stems.data, per = BINS * frames * 2;
-    const speech = istft(out.subarray(0, per), frames, WINDOW), sfx = istft(out.subarray(2 * per, 3 * per), frames, WINDOW);
-    const len = Math.min(WINDOW, n - s);
+    const speech = istft(out.subarray(0, per), frames, W), sfx = istft(out.subarray(2 * per, 3 * per), frames, W);
+    const len = Math.min(W, n - s);
     for (let i = 0; i < len; i++) { sum[c][s + i] += (speech[i] + sfx[i]) * fade[i]; weight[c][s + i] += fade[i]; }
     step++; onProgress?.(step / mine.length);
   }

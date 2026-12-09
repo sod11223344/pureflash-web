@@ -3,7 +3,7 @@ import * as dl from "./dl.js";
 import { editorPage } from "./editor.js";
 import { diagPage } from "./diag.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
-import { probe, checkSTFT } from "./device.js";
+import { probe, checkSTFT, windowSeconds, isIOS } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
 import { log, logError, dump, clear } from "./log.js";
 
@@ -549,7 +549,7 @@ async function deviceCard(item, video) {
           else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage, name: m.name }));
         };
         const copy = N === 1 ? chans : chans.map(c => c.slice());
-        w.postMessage({ type: "run", ep, shard: N > 1 ? { k, n: N } : undefined, channels: copy }, copy.map(c => c.buffer));
+        w.postMessage({ type: "run", ep, window: Math.round(caps.winSec * 48000), shard: N > 1 ? { k, n: N } : undefined, channels: copy }, copy.map(c => c.buffer));
       })));
       let clean;
       if (N === 1) clean = { channels: parts[0].channels, took: parts[0].took };
@@ -560,7 +560,7 @@ async function deviceCard(item, video) {
           for (let n = 0; n < len; n++) { let s = 0, wgt = 0; for (const p of parts) { s += p.raw.sum[c][n]; wgt += p.raw.weight[c][n]; } out[n] = s / Math.max(wgt, 1e-6); }
           return out; }) };
       }
-      const took = clean.took, perWin = took / (nch * Math.max(1, Math.ceil((seconds * 48000 - 192000) / 96000) + 1));
+      const took = clean.took, perWin = took / (nch * Math.max(1, seconds / 4));   // seconds of work per 4 s of audio per channel, whatever the window size
       speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed));
       const blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
       log("process", "done", { seconds, took: +took.toFixed(1), ep });
@@ -707,6 +707,7 @@ async function settings() {
     report.replaceChildren(...["secure", "webgpu", "wasm", "simd", "threads", "webcodecs", "opfs", "serviceWorker", "recorder"]
       .map(k => h("tr", {}, h("td", {}, t("cap_" + k)), yes(r[k]))),
       h("tr", {}, h("td", {}, t("cap_cores")), h("td", { dir: "ltr" }, `${r.cores}${r.memoryHint ? ` · ≥${r.memoryHint} GB` : ""}`)),
+      h("tr", {}, h("td", {}, t("cap_win")), h("td", { dir: "ltr" }, `${r.winSec} s`)),
       h("tr", {}, h("td", {}, t("cap_engine")), h("td", { dir: "ltr" }, r.engine + (r.webgpu ? ` · buffer ${size(r.gpuBuffer)}${r.gpuF16 ? " · f16" : ""}` : ""))));
   });
   store.room().then(r => { space.textContent = r ? `${t("used")} ${size(r.used)} / ${size(r.quota)}` : t("unknown"); });
@@ -723,8 +724,17 @@ async function settings() {
       } }, t("run_check")), check),
     speedCard(),
     card(h("h2", {}, lang() === "en" ? "Device diagnostics" : "تشخيص الجهاز"), dim(lang() === "en" ? "Measure WebGPU, memory and speed on this device without downloading the models; compare before and after a system update." : "قياس WebGPU والذاكرة والسرعة على هذا الجهاز دون تنزيل النماذج، ومقارنته قبل التحديث وبعده."), h("a", { href: "#diag", className: "btn" }, lang() === "en" ? "Open" : "فتح")),
+    winCard(),
     diagCard(),
     card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
+}
+
+// separation window: automatic (4 s, or 2 s on phones and 4 GB devices) or forced; shorter windows need about half the GPU memory
+function winCard() {
+  const en = lang() === "en", cur = localStorage.getItem("pf.win") || "auto";
+  const sel = h("select", { onchange: () => { sel.value === "auto" ? localStorage.removeItem("pf.win") : localStorage.setItem("pf.win", sel.value); toast(en ? "Saved: applies to the next removal" : "تم الحفظ: يسري على الإزالة التالية"); } },
+    ...[["auto", en ? "Automatic (recommended)" : "تلقائي (موصى به)"], ["2", en ? "2 s: least memory" : "2 ثانية: أقل ذاكرة"], ["3", en ? "3 s" : "3 ثوانٍ"], ["4", en ? "4 s: the original setting" : "4 ثوانٍ: الإعداد الأصلي"]].map(([v, l]) => h("option", { value: v, selected: v === cur }, l)));
+  return card(h("h2", {}, en ? "Music removal window" : "نافذة إزالة الموسيقى"), dim(en ? "Shorter windows use about half the graphics memory (4 s about 1.1 GB, 2 s about 0.6 GB on the test PC) so phones do not run out; changing it affects only the next removal." : "النوافذ الأقصر تستهلك نحو نصف ذاكرة الرسوميات (4 ثوانٍ نحو 1.1 GB و2 ثانية نحو 0.6 GB على كمبيوتر الاختبار) كي لا تنفد ذاكرة الجوال. التغيير يخص الإزالة التالية فقط."), sel);
 }
 
 // measures this device: one 4 s window per engine (the second run, after warm-up); the faster engine is used from then on
@@ -739,7 +749,7 @@ function speedCard() {
     for (const ep of [caps.webgpu && "webgpu", caps.wasm && (caps.threads || !caps.webgpu) && "wasm"].filter(Boolean)) {
       out.textContent = `${t("working")} ${ep}…`;
       const w = new Worker("aiworker.js", { type: "module" });
-      const run = () => new Promise((ok, bad) => { w.onmessage = ({ data: m }) => { if (m.type === "done") ok(m.took); if (m.type === "error") bad(new Error(m.message)); if (m.type === "log") log(m.stage, m.message, m.data); }; w.postMessage({ type: "run", ep, channels: [ch.slice()] }); });
+      const run = () => new Promise((ok, bad) => { w.onmessage = ({ data: m }) => { if (m.type === "done") ok(m.took); if (m.type === "error") bad(new Error(m.message)); if (m.type === "log") log(m.stage, m.message, m.data); }; w.postMessage({ type: "run", ep, window: Math.round(caps.winSec * 48000), channels: [ch.slice()] }); });
       try { await run(); speed[ep] = +(await run()).toFixed(2); } catch (e) { logError("process", e); }
       w.terminate();
     }
@@ -798,7 +808,7 @@ async function runClean(it, c) {
           else if (m.type === "done") ok(m);
           else if (m.type === "error") bad(new Error(m.message));
         };
-        w.postMessage({ type: "run", ep, channels: chans }, chans.map(x => x.buffer));
+        w.postMessage({ type: "run", ep, window: Math.round(windowSeconds({ ios: isIOS(), memoryHint: navigator.deviceMemory }) * 48000), channels: chans }, chans.map(x => x.buffer));
       });
       const off = Math.round((a - s0) * 48000), len = Math.min(total - written, Math.round((b - a) * 48000)), out = new Int16Array(len * 2);
       for (let i = 0; i < len; i++) for (let k = 0; k < 2; k++) out[i * 2 + k] = Math.max(-1, Math.min(1, res.channels[Math.min(k, res.channels.length - 1)][off + i] || 0)) * 32767;
