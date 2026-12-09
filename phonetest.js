@@ -15,7 +15,7 @@ function add(name, ok, detail) {
 async function step(name, fn) { const t0 = performance.now(); try { const r = await fn(); add(name, r?.ok ?? true, (r?.d ? r.d + " · " : "") + sec(performance.now() - t0)); } catch (e) { add(name, false, String(e && e.message || e).slice(0, 160)); } }
 
 // a 3 s test movie made with the browser's own encoders: moving picture + tone
-async function makeSource() {
+export async function makeSource() {
   if (!globalThis.VideoEncoder) throw new Error("no VideoEncoder");
   const W = 320, H = 240, fps = 30, N = 90, vc = { codec: "avc1.42001f", width: W, height: H, bitrate: 600000, framerate: fps };
   if (!(await VideoEncoder.isConfigSupported(vc).catch(() => ({}))).supported) throw new Error("H.264 encode not supported");
@@ -41,11 +41,17 @@ async function checkFile(item, expect) {
 $("go").onclick = async () => {
   $("go").disabled = true; out.replaceChildren(); lines.length = 0; bar.style.display = ""; bar.value = 0;
   lines.push(`PureFlash ${globalThis.PF_VERSION || ""} · ${new Date().toISOString().slice(0, 16)} · ${navigator.userAgent}`);
-  const caps = await probe(); let n = 0; const total = 6 + ($("oSpeed").checked ? 1 : 0) + ($("oMt").checked ? 1 : 0), tick = () => { bar.value = ++n / total; };
+  const caps = await probe(); let n = 0; const total = 7 + ($("oSpeed").checked ? 1 : 0) + ($("oMt").checked ? 1 : 0), tick = () => { bar.value = ++n / total; };
   await step("القدرات", async () => { tick(); return { ok: true, d: `WebGPU ${caps.webgpu}, f16 ${caps.gpuF16}, threads ${caps.threads}, cores ${caps.cores}, memory hint ${caps.memoryHint}, OPFS ${caps.opfs}, VideoEncoder ${!!globalThis.VideoEncoder}, AudioEncoder ${!!globalThis.AudioEncoder}, engine ${caps.engine}, window ${caps.winSec}s` }; });
   await step("التخزين", async () => { tick(); const e = await navigator.storage?.estimate?.(); const p = await navigator.storage?.persist?.().catch(() => false); return { ok: !!e, d: e ? `${Math.round(e.usage / 1e6)} MB of ${Math.round(e.quota / 1e6)} MB, persistent ${p}` : "no estimate" }; });
   let src = null;
   await step("إنشاء فيديو اختبار (ترميز H.264 + AAC)", async () => { src = await makeSource(); tick(); return { ok: true, d: Math.round(src.size / 1024) + " KB" }; });
+  await step("فتح فيديو الاختبار في المتصفح", async () => {
+    if (!src) throw new Error("لا فيديو اختبار");
+    const f = await store.file(src), bytes = await f.arrayBuffer(), tryOpen = blob => new Promise(ok => { const v = document.createElement("video"); v.muted = true; v.playsInline = true; v.preload = "auto"; v.src = URL.createObjectURL(blob); v.onloadedmetadata = () => ok("ok " + v.duration.toFixed(2) + " s"); v.onerror = () => ok("error " + (v.error ? v.error.code + " " + (v.error.message || "") : "?")); setTimeout(() => ok("timeout"), 6000); });
+    const a = await tryOpen(f), b2 = await tryOpen(new Blob([bytes], { type: "video/mp4" })), brands = new TextDecoder().decode(new Uint8Array(bytes, 4, 12));
+    tick(); return { ok: a.startsWith("ok"), d: `من المخزن: ${a}; من الذاكرة: ${b2}; ${brands.replace(/[^ -~]/g, ".")}; VideoDecoder ${!!globalThis.VideoDecoder}` };
+  });
   const P = () => ({ clips: [{ id: "c1", item: src.id, name: "t", from: 0, to: 3, speed: 1, vol: 1, clean: null }], texts: [{ id: "x", text: "PureFlash", start: 0.5, dur: 1.5, x: 0.1, y: 0.1, size: 0.1, color: "#ffd400" }], images: [], trans: "none", subs: false, res: "source", fps: 30 });
   const made = [];
   for (const [label, force] of [["تصدير MP4 (المسار العادي)", { noCopy: true }], ["تصدير MP4 (مرمّز AAC البديل)", { noCopy: true, wasmAac: true }]]) {

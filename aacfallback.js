@@ -17,7 +17,10 @@ export class AacFallback {
   emit(packets) {
     for (const p of packets) {
       const meta = this.first ? { decoderConfig: { codec: "mp4a.40.2", numberOfChannels: this.ch, sampleRate: this.sr, description: this.desc } } : undefined; this.first = false;
-      this.output(new Uint8Array(p.encodedData), Math.max(0, Math.round(p.pts / this.sr * 1e6)), Math.round(p.duration / this.sr * 1e6), meta);
+      // timestamps come from the packet count, not from the encoder's pts: the encoder's first packet is its priming delay (pts below zero), and clamping it made two packets
+      // start at 0, i.e. a sample of zero length in the MP4 sample table, which Safari refuses to open. One packet = one frame = a strictly increasing, constant step.
+      const k = this.k = (this.k ?? -1) + 1, fs = this.fs;
+      this.output(new Uint8Array(p.encodedData), Math.round(k * fs / this.sr * 1e6), Math.round(fs / this.sr * 1e6), meta);
     }
   }
   // AudioData with format f32-planar (the editor's own); queued so frames are encoded in order

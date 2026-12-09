@@ -516,6 +516,7 @@ function mtCard(item) {
         w.onmessage = ({ data: m }) => {
           if (m.type === "log") log(m.stage, m.message, m.data);
           else if (m.type === "stage") { stage = m.stage; job.stage = m.stage; paintTasks(); }
+          else if (m.type === "dl") { const f = Math.min(1, m.n / m.total), el = (performance.now() - t0) / 1000; job.stage = "model"; job.p = 0.1 * f; job.eta = f > 0.02 ? el / f * (1 - f) : 0; paintTasks(); }   // first-time download of the extra translation model
           else if (m.type === "progress") { job.p = m.p; job.eta = (performance.now() - t0) / 1000 / Math.max(m.p, 0.01) * (1 - m.p); paintTasks(); }
           else if (m.type === "mt-done") ok(m.texts);
           else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
@@ -568,7 +569,7 @@ async function deviceCard(item, video) {
   const speed = JSON.parse(localStorage.getItem("pf.speed") || "{}");
   const cpuOk = caps.wasm && (caps.threads || !caps.webgpu);
   const ep = caps.webgpu && cpuOk && speed.webgpu && speed.wasm ? (speed.webgpu <= speed.wasm ? "webgpu" : "wasm") : caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
-  const secs = h("select", {}, ...[10, 20, 30].map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
+  const secs = h("select", {}, ...(caps.mobile ? [10] : [10, 20, 30]).map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
   const result = h("div");
   // honest time estimate from this device's own last measurement (seconds of work per 4 s of stereo audio); none until one run has finished
   const est = dim(""), estPaint = () => {
@@ -638,6 +639,7 @@ async function deviceCard(item, video) {
   } });
   return card(h("h2", {}, t("on_device")), dim(ep ? `${t("engine_is")} ${ep}` : t("no_engine")),
     h("div", { className: "row" }, secs, run.appendChild(document.createTextNode(t("ondev_run"))) && run), est, tierBox, result,
+    caps.mobile ? h("p", { className: "bad" }, document.documentElement.lang === "en" ? "Experimental on phones: measured on an iPhone 13, 10 s of audio took about 2 minutes (0.08× real time). Not meant for whole films: use the computer for those." : "تجريبي على الهواتف: على iPhone 13 استغرقت معالجة 10 ثوانٍ نحو دقيقتين (0.08× من الزمن الحقيقي). غير مخصص للأفلام الكاملة: استخدم الكمبيوتر لها.") : null,
     dim(t("ondev_note")), !caps.threads && ep === "wasm" ? dim(t("single_thread")) : "");
 }
 

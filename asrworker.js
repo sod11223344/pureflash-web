@@ -3,17 +3,25 @@ import { setupOrt } from "./ai.js";
 
 // A host that limits file size (25 MiB) keeps the larger model files as parts with a .json list: Transformers.js gets them joined.
 const realFetch = self.fetch.bind(self);
+// Each part is fetched as a Blob (the browser may keep it on disk instead of in memory: iPhone) and retried; a part that still fails raises its own error
+// (before: any failure fell back to the plain file name, which does not exist, and the model looked "not found locally").
+const partBlob = async u => {
+  let last;
+  for (let k = 0; k < 4; k++) {
+    try { const r = await realFetch(u); if (!r.ok) throw new Error(r.status + " " + u.split("/").slice(-2).join("/")); return await r.blob(); }
+    catch (e) { last = e; await new Promise(ok => setTimeout(ok, 500 * (k + 1))); }
+  }
+  throw new Error("model part could not be downloaded: " + String(last && last.message || last).slice(0, 120));
+};
 self.fetch = async (input, init) => {
   const url = typeof input === "string" ? input : input.url;
   if (/\/models\/whisper\/.*\.onnx$/.test(url)) {
-    try {
-      const m = await realFetch(url + ".json");
-      if (m.ok && (m.headers.get("content-type") || "").includes("json")) {
-        const parts = (await m.json()).parts, dir = url.slice(0, url.lastIndexOf("/") + 1), bufs = [];
-        for (const p of parts) bufs.push(await (await realFetch(dir + p)).arrayBuffer());
-        return new Response(new Blob(bufs), { status: 200, headers: { "content-type": "application/octet-stream" } });
-      }
-    } catch {}
+    let m = null; try { m = await realFetch(url + ".json"); } catch {}
+    if (m && m.ok && (m.headers.get("content-type") || "").includes("json")) {
+      const parts = (await m.json()).parts, dir = url.slice(0, url.lastIndexOf("/") + 1), bufs = [];
+      for (const p of parts) bufs.push(await partBlob(dir + p));
+      return new Response(new Blob(bufs), { status: 200, headers: { "content-type": "application/octet-stream" } });
+    }
   }
   return realFetch(input, init);
 };
@@ -80,13 +88,14 @@ addEventListener("message", async ({ data }) => {
         say({ type: "stage", stage: "model" });
         await setupOrt(data.threads); const { pipeline, env } = await import("./vendor/whisper/transformers.web.min.js");
         env.useCustomCache = false; env.allowLocalModels = false; env.allowRemoteModels = true; env.useBrowserCache = true;
-        const pv = await pipeline("translation", "Xenova/opus-mt-" + data.pivot + "-en", { device: "wasm", dtype: { encoder_model: "q8", decoder_model_merged: "q8" } });
+        const seen = {}, pv = await pipeline("translation", "Xenova/opus-mt-" + data.pivot + "-en", { device: "wasm", dtype: { encoder_model: "q8", decoder_model_merged: "q8" },
+          progress_callback: q => { if (q.status === "progress" && q.file) { seen[q.file] = q.loaded; say({ type: "dl", n: Object.values(seen).reduce((x, y) => x + y, 0), total: data.pivot === "ja" ? 112e6 : 132e6 }); } } });
         say({ type: "stage", stage: "process" });
         const lp = x => /(.{6,}?)/.test(x) || /(\S+)(\s+){3,}/.test(x), en = [];
         for (let i = 0; i < texts.length; i++) {
           const src = texts[i]; let r = "";
           if (src.trim()) { r = (await pv([src], { num_beams: 2, max_new_tokens: 200 }))[0].translation_text; if (!r || lp(r) || r.length > 8 * src.length + 60) { r = (await pv([src], { num_beams: 1, max_new_tokens: 120 }))[0].translation_text; if (!r || lp(r)) r = ""; } }
-          en.push(r); if (i % 4 === 3 || i === texts.length - 1) say({ type: "progress", p: 0.4 * (i + 1) / texts.length });
+          en.push(r); if (i % 4 === 3 || i === texts.length - 1) say({ type: "progress", p: 0.1 + 0.3 * (i + 1) / texts.length });
         }
         try { await pv.dispose?.(); } catch {}
         texts = en; base = 0.4;
