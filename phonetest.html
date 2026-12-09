@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PureFlash · فحص الجهاز</title>
+<link rel="stylesheet" href="styles.css">
+<style>body{padding:16px;max-width:640px;margin:0 auto}.row2{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}.pass{color:#6ee7a0}.fail{color:#ff7b7b}.skip{opacity:.6}pre{white-space:pre-wrap;word-break:break-word;font-size:12px}</style>
+</head>
+<body>
+<h1>فحص الجهاز الشامل</h1>
+<p class="dim">يشغّل كل اختبارات الهاتف المطلوبة تلقائيًا ثم يعطيك تقريرًا واحدًا تنسخه أو تشاركه. أبقِ الصفحة مفتوحة والشاشة مضاءة. لا شيء يُرسَل إلى أي خادم.</p>
+<div class="card">
+  <label class="chk"><input type="checkbox" id="oSpeed" checked> قياس سرعة إزالة الموسيقى (10 ثوانٍ؛ يحمّل المحرك عند أول مرة وقد يستغرق دقائق)</label><br>
+  <label class="chk"><input type="checkbox" id="oMt"> اختبار ترجمة اليابانية والإيطالية (يحمّل نحو 250 ميجابايت مرة واحدة)</label>
+  <div class="row2"><button class="primary" id="go">ابدأ الفحص</button><button id="copy" hidden>نسخ التقرير</button><button id="share" hidden>مشاركة</button></div>
+  <progress id="bar" max="1" value="0" style="width:100%;display:none"></progress>
+</div>
+<div class="card"><div id="out"></div><pre id="rep"></pre></div>
+<script src="version.js"></script>
+<script type="module" src="phonetest.js"></script>
+</body>
+</html>

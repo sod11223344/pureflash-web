@@ -17,6 +17,16 @@ export function windowSeconds(r) {
   return small ? 2 : 4;
 }
 
+// Engine tier from this device's own measurement (seconds of work per 4 s of one audio channel, stored after every run as pf.speed[engine]).
+// real-time factor = audio seconds / work seconds for stereo. Tier 1 (>= 1.5): whole files on the device. Tier 2 (0.3 to 1.5): long files take longer than the film;
+// run them in the background or on the computer. Tier 3 (< 0.3): short clips only, long files go to the computer. null = not measured yet.
+export function engineTier(ep) {
+  let sp = {}; try { sp = JSON.parse(localStorage.getItem("pf.speed") || "{}"); } catch {}
+  const per = sp[ep]; if (!per) return null;
+  const rtf = 4 / (2 * per);
+  return { rtf: +rtf.toFixed(2), tier: rtf >= 1.5 ? 1 : rtf >= 0.3 ? 2 : 3 };
+}
+
 export async function probe() {
   const r = {
     secure: isSecureContext,

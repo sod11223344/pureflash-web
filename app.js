@@ -3,7 +3,7 @@ import * as dl from "./dl.js";
 import { editorPage } from "./editor.js";
 import { diagPage } from "./diag.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
-import { probe, checkSTFT, windowSeconds, isIOS, tuneChoice } from "./device.js";
+import { probe, checkSTFT, windowSeconds, isIOS, tuneChoice, engineTier } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
 import { log, logError, dump, clear } from "./log.js";
 
@@ -577,6 +577,13 @@ async function deviceCard(item, video) {
     est.textContent = en ? `Last measured on this device: ${secs.value} s of audio takes about ${Math.round(work)} s` + (x > 1 ? ` (${x.toFixed(1)}× slower than real time; one hour of film would take about ${m} min)` : "") : `آخر قياس على هذا الجهاز: ${secs.value} ثانية صوت تستغرق نحو ${Math.round(work)} ثانية` + (x > 1 ? ` (أبطأ ${x.toFixed(1)}× من الزمن الحقيقي؛ ساعة فيلم تحتاج نحو ${m} دقيقة)` : "");
   };
   secs.onchange = estPaint; estPaint();
+  const tierBox = dim(""), tierPaint = () => {
+    const ti = engineTier(ep), en = document.documentElement.lang === "en"; if (!ti) { tierBox.textContent = ""; return; }
+    tierBox.textContent = ti.tier === 1 ? (en ? `Device class 1: ${ti.rtf}× real time. Whole files can be processed here.` : `مستوى الجهاز 1: ${ti.rtf}× من الزمن الحقيقي. يمكن معالجة ملفات كاملة هنا.`)
+      : ti.tier === 2 ? (en ? `Device class 2: ${ti.rtf}× real time. Long files take longer than the film: keep the page open, or process them on the computer.` : `مستوى الجهاز 2: ${ti.rtf}× من الزمن الحقيقي. الملفات الطويلة تستغرق أطول من الفيلم: أبقِ الصفحة مفتوحة أو عالجها على الكمبيوتر.`)
+      : (en ? `Device class 3: ${ti.rtf}× real time. Use short clips here (up to 30 s); process whole films with PureFlash on the computer.` : `مستوى الجهاز 3: ${ti.rtf}× من الزمن الحقيقي. استخدم هنا مقاطع قصيرة (حتى 30 ثانية)؛ عالج الأفلام الكاملة ببرنامج PureFlash على الكمبيوتر.`);
+  };
+  tierPaint();
   const run = h("button", { className: "primary", disabled: !ep, onclick: async () => {
     run.disabled = true; result.replaceChildren();
     const id = "ai" + Date.now(), ctl = new AbortController(), job = { title: t("ondev_job") + " · " + item.name, p: 0, abort: ctl };
@@ -616,7 +623,7 @@ async function deviceCard(item, video) {
           return out; }) };
       }
       const took = clean.took, perWin = took / (nch * Math.max(1, seconds / 4));   // seconds of work per 4 s of audio per channel, whatever the window size
-      speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed)); estPaint();
+      speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed)); estPaint(); tierPaint();
       const blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
       log("process", "done", { seconds, took: +took.toFixed(1), ep });
       job.done = true; paintTasks();
@@ -630,7 +637,7 @@ async function deviceCard(item, video) {
     } finally { run.disabled = false; paintTasks(); }
   } });
   return card(h("h2", {}, t("on_device")), dim(ep ? `${t("engine_is")} ${ep}` : t("no_engine")),
-    h("div", { className: "row" }, secs, run.appendChild(document.createTextNode(t("ondev_run"))) && run), est, result,
+    h("div", { className: "row" }, secs, run.appendChild(document.createTextNode(t("ondev_run"))) && run), est, tierBox, result,
     dim(t("ondev_note")), !caps.threads && ep === "wasm" ? dim(t("single_thread")) : "");
 }
 
@@ -782,7 +789,8 @@ async function settings() {
     winCard(),
     mtBigCard(),
     diagCard(),
-    card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
+    card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences"))),
+    card(h("h2", {}, document.documentElement.lang === "en" ? "Device check" : "فحص الجهاز"), dim(document.documentElement.lang === "en" ? "Runs every compatibility test (export, audio encoder, storage, speed) and gives one report." : "يشغّل كل اختبارات التوافق (التصدير، ترميز الصوت، التخزين، السرعة) ويعطيك تقريرًا واحدًا."), h("a", { href: "phonetest.html", className: "btn" }, document.documentElement.lang === "en" ? "Open device check" : "فتح فحص الجهاز"))];
 }
 
 // separation window: automatic (4 s, or 2 s on phones and 4 GB devices) or forced; shorter windows need about half the GPU memory
