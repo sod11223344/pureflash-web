@@ -548,6 +548,13 @@ async function deviceCard(item, video) {
   const ep = caps.webgpu && cpuOk && speed.webgpu && speed.wasm ? (speed.webgpu <= speed.wasm ? "webgpu" : "wasm") : caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
   const secs = h("select", {}, ...[10, 20, 30].map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
   const result = h("div");
+  // honest time estimate from this device's own last measurement (seconds of work per 4 s of stereo audio); none until one run has finished
+  const est = dim(""), estPaint = () => {
+    const per = speed[ep]; if (!per) { est.textContent = ""; return; }
+    const work = +secs.value / 4 * per * 2, x = work / +secs.value, en = document.documentElement.lang === "en", m = Math.round(x * 60);
+    est.textContent = en ? `Last measured on this device: ${secs.value} s of audio takes about ${Math.round(work)} s` + (x > 1 ? ` (${x.toFixed(1)}× slower than real time; one hour of film would take about ${m} min)` : "") : `آخر قياس على هذا الجهاز: ${secs.value} ثانية صوت تستغرق نحو ${Math.round(work)} ثانية` + (x > 1 ? ` (أبطأ ${x.toFixed(1)}× من الزمن الحقيقي؛ ساعة فيلم تحتاج نحو ${m} دقيقة)` : "");
+  };
+  secs.onchange = estPaint; estPaint();
   const run = h("button", { className: "primary", disabled: !ep, onclick: async () => {
     run.disabled = true; result.replaceChildren();
     const id = "ai" + Date.now(), ctl = new AbortController(), job = { title: t("ondev_job") + " · " + item.name, p: 0, abort: ctl };
@@ -587,7 +594,7 @@ async function deviceCard(item, video) {
           return out; }) };
       }
       const took = clean.took, perWin = took / (nch * Math.max(1, seconds / 4));   // seconds of work per 4 s of audio per channel, whatever the window size
-      speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed));
+      speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed)); estPaint();
       const blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
       log("process", "done", { seconds, took: +took.toFixed(1), ep });
       job.done = true; paintTasks();
@@ -601,7 +608,7 @@ async function deviceCard(item, video) {
     } finally { run.disabled = false; paintTasks(); }
   } });
   return card(h("h2", {}, t("on_device")), dim(ep ? `${t("engine_is")} ${ep}` : t("no_engine")),
-    h("div", { className: "row" }, secs, run.appendChild(document.createTextNode(t("ondev_run"))) && run), result,
+    h("div", { className: "row" }, secs, run.appendChild(document.createTextNode(t("ondev_run"))) && run), est, result,
     dim(t("ondev_note")), !caps.threads && ep === "wasm" ? dim(t("single_thread")) : "");
 }
 

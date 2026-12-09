@@ -124,6 +124,10 @@ addEventListener("message", async ({ data }) => {
     const padded = new Float32Array(data.audio.length + 24000); padded.set(data.audio);   // 1.5 s of silence at the end: Whisper otherwise drops the last sentence
     const t0 = performance.now(), out = await asr(padded, opt);
     const cues = (out.chunks || []).map(c => ({ start: (c.timestamp[0] ?? 0) + data.offset, end: (c.timestamp[1] ?? c.timestamp[0] + 2) + data.offset, text: c.text.replace(/\[(BLANK_AUDIO|MUSIC|Music|Silence)\]/g, "").trim() })).filter(c => c.text && !/^[\[(][^\])]*[\])]$/.test(c.text) && !/^[\[(♪\s]*(music|applause|laughter|screaming|silence|blank_audio)/i.test(c.text));
+    // Whisper invents stock phrases over silence or music ("thanks for watching", credits in several languages). Such a line is dropped only when the audio under it is almost silent.
+    const STOCK = /^(thanks? for watching|thank you for watching|thank you\.?|subtitles? (by|from)|subtitled by|amara\.org|please subscribe|ご視聴ありがとうございました|ありがとうございました|チャンネル登録|grazie (a tutti )?per (aver )?(guardato|la visione)|sottotitoli (creati )?(da|a cura)|اشترك في القناة|ترجمة\s)/i;
+    const rmsAt = (a, b) => { const s = Math.max(0, Math.floor((a - data.offset) * 16000)), e = Math.min(data.audio.length, Math.ceil((b - data.offset) * 16000)); let q = 0; for (let i = s; i < e; i++) q += data.audio[i] * data.audio[i]; return e > s ? Math.sqrt(q / (e - s)) : 0; };
+    for (let i = cues.length - 1; i >= 0; i--) { const c = cues[i]; if (STOCK.test(c.text.trim()) && rmsAt(c.start, c.end) < 0.004) cues.splice(i, 1); }
     const fl = data.overlap === false ? null : await overlapFrames(data.audio);
     if (fl && fl.length) for (const c of cues) {
       const a = c.start - data.offset, b = c.end - data.offset; let n = 0, m = 0;

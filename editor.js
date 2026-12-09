@@ -31,7 +31,7 @@ const srcTime = (o, t) => o.c.from + (t - o.start) * o.c.speed;
 const alphaOf = (P, o, t) => P.trans === "dip" ? Math.max(0, Math.min(1, (t - o.start) / DIP, (o.end - t) / DIP)) : o.xin ? Math.min(1, (t - o.start) / o.xin) : 1;
 // sound gain of a clip at timeline time t
 function gainOf(P, o, t) {
-  let g = o.c.vol;
+  let g = Number.isFinite(o.c.vol) ? o.c.vol : 1;   // a clip without a volume (old projects, imports) plays at full level, never NaN
   if (P.trans === "dip") g *= Math.max(0, Math.min(1, (t - o.start) / DIP, (o.end - t) / DIP));
   else if (P.trans === "cross") { if (o.xin) g *= Math.min(1, (t - o.start) / o.xin); if (o.xout) g *= Math.min(1, (o.end - t) / o.xout); }
   return g;
@@ -151,9 +151,9 @@ export async function copyExport(P, { onProgress, signal, fileOf }, got) {
   let writable = null, target;
   if (opfs) { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); writable = await (await d.getFileHandle(id, { create: true })).createWritable(); target = new FileSystemWritableFileStreamTarget(writable); }
   else { if (file.size > 400e6) throw new Error(L("هذا المتصفح يبني الملف في الذاكرة والملف كبير", "This browser builds the file in memory and the file is large")); target = new ArrayBufferTarget(); }
-  const acfg = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 }, aac = globalThis.AudioEncoder && (await AudioEncoder.isConfigSupported(acfg).catch(() => ({}))).supported;
+  const acfg = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 }, aac = await aacAvailable(acfg);
   const muxer = new Muxer({ target, video: { codec: /^avc/.test(info.codec) ? "avc" : "hevc", width: info.w, height: info.h }, audio: aac ? { codec: "aac", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
-  let fail = null; const aenc = aac ? new AudioEncoder({ output: (ch, m) => muxer.addAudioChunk(ch, m), error: e => { fail = e; } }) : null; aenc?.configure(acfg);
+  let fail = null; const aenc = aac ? await makeAac(muxer, acfg, e => { fail = e; }) : null;
   try {
     const meta = { decoderConfig: { codec: info.codec, description: info.cfg.description, codedWidth: info.w, codedHeight: info.h } }, dts0 = info.dts[a];
     for (let i = a; i < b;) {
@@ -169,7 +169,7 @@ export async function copyExport(P, { onProgress, signal, fileOf }, got) {
     if (aenc) for (let w0 = 0; w0 < T; w0 += 20) {
       if (signal?.aborted) throw new DOMException("cancelled", "AbortError"); if (fail) throw fail;
       const w1 = Math.min(T, w0 + 20), mix = await mixWindow(P, lay, w0, w1, fileOf), n = mix[0].length;
-      for (let p = 0; p < n; p += 48000) { const len = Math.min(48000, n - p), part = new Float32Array(len * 2); part.set(mix[0].subarray(p, p + len), 0); part.set(mix[1].subarray(p, p + len), len); aenc.encode(new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: len, numberOfChannels: 2, timestamp: Math.round((w0 + p / 48000) * 1e6), data: part })); }
+      for (let p = 0; p < n; p += 48000) { const len = Math.min(48000, n - p), part = new Float32Array(len * 2); part.set(mix[0].subarray(p, p + len), 0); part.set(mix[1].subarray(p, p + len), len); aenc.encode(mkAudio(part, len, Math.round((w0 + p / 48000) * 1e6))); }
       while (aenc.encodeQueueSize > 20) await new Promise(r => setTimeout(r, 4));
       onProgress?.(0.6 + 0.39 * w1 / T, 0);
     }
@@ -183,6 +183,17 @@ export async function copyExport(P, { onProgress, signal, fileOf }, got) {
     return { item, info: { copied: true, noAudio: !aenc, inMemory: !opfs, W: info.w, H: info.h, fps: +(info.count / info.duration).toFixed(2), codec: info.codec, audio: "mp4a.40.2", seconds: T, took, speedX: T / took, hdr: info.hdr, decoder: 0, seek: 0 } };
   } catch (e) { try { aenc?.close(); } catch {} if (writable) { await writable.abort().catch(() => {}); (await navigator.storage.getDirectory().then(d => d.getDirectoryHandle("media"))).removeEntry(id).catch(() => {}); } throw e; }
 }
+
+// ---- audio encoding: native AudioEncoder (AAC) when the browser has it, otherwise the bundled WebAssembly AAC-LC encoder
+const nativeAac = async cfg => !!globalThis.AudioEncoder && !!(await AudioEncoder.isConfigSupported(cfg).catch(() => ({}))).supported;
+async function aacAvailable(cfg, force) { return (!force?.wasmAac && await nativeAac(cfg)) || (typeof Worker === "function"); }
+async function makeAac(muxer, cfg, onFail, force) {
+  if (!force?.wasmAac && await nativeAac(cfg)) { const e = new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: onFail }); e.configure(cfg); return e; }
+  const { AacFallback } = await import("./aacfallback.js"), e = new AacFallback({ output: (d, ts, du, m) => muxer.addAudioChunkRaw(d, "key", ts, du, m), error: onFail }); await e.configure(cfg); return e;
+}
+// planar stereo block -> AudioData, or a minimal stand-in where this browser has no AudioData (the wasm encoder only needs copyTo)
+const mkAudio = (part, len, ts) => globalThis.AudioData ? new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: len, numberOfChannels: 2, timestamp: ts, data: part })
+  : { numberOfFrames: len, timestamp: ts, copyTo: (dst, o) => dst.set(part.subarray(o.planeIndex * len, (o.planeIndex + 1) * len)), close() {} };
 
 export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, force }) {
   if (!P.clips.length) throw new Error(L("لا توجد مقاطع", "No clips"));
@@ -201,18 +212,17 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
   W -= W % 2; H -= H % 2;
   const fps = +P.fps || 30, vcfg = await pickVideoConfig(W, H, fps);
   if (!vcfg) throw new Error(L("هذا الجهاز لا يرمّز الفيديو بهذه الدقة والمعدل", "This device cannot encode video at this size and frame rate"));
-  const acfgAac = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 };
-  const aac = globalThis.AudioEncoder && (await AudioEncoder.isConfigSupported(acfgAac).catch(() => ({}))).supported;
-  const acfg = aac ? acfgAac : { codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 160000 };
+  const acfg = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 };
+  const aac = await aacAvailable(acfg, force);   // native AAC, else the bundled WebAssembly AAC encoder (Safari without audio WebCodecs)
   const opfs = navigator.storage?.getDirectory && globalThis.FileSystemFileHandle?.prototype.createWritable;
   if (!opfs && T * vcfg.bitrate / 8 > 400e6) throw new Error(L("هذا المتصفح يبني الملف في الذاكرة؛ اختر دقة أقل أو مدة أقصر (الحد نحو 400 ميجابايت)", "This browser builds the file in memory; choose a lower size or a shorter edit (limit about 400 MB)"));
   const id = uid(); let writable = null, target;
   if (opfs) { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); writable = await (await d.getFileHandle(id, { create: true })).createWritable(); target = new FileSystemWritableFileStreamTarget(writable); }
   else target = new ArrayBufferTarget();
-  const muxer = new Muxer({ target, video: { codec: "avc", width: W, height: H, frameRate: fps }, audio: globalThis.AudioEncoder ? { codec: aac ? "aac" : "opus", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
+  const muxer = new Muxer({ target, video: { codec: "avc", width: W, height: H, frameRate: fps }, audio: aac ? { codec: "aac", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
   let fail = null;
   const venc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { fail = e; } }); venc.configure(vcfg);
-  const aenc = globalThis.AudioEncoder ? new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: e => { fail = e; } }) : null; aenc?.configure(acfg);
+  const aenc = aac ? await makeAac(muxer, acfg, e => { fail = e; }, force) : null;
   const cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(W, H) : Object.assign(document.createElement("canvas"), { width: W, height: H }), ctx = cv.getContext("2d", { alpha: false });
   const N = Math.ceil(T * fps), t0 = performance.now();
   try {
@@ -235,7 +245,7 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
       const w1 = Math.min(T, w0 + 20), mix = await mixWindow(P, lay, w0, w1, fileOf), n = mix[0].length;
       for (let p = 0; p < n; p += 48000) {
         const len = Math.min(48000, n - p), part = new Float32Array(len * 2); part.set(mix[0].subarray(p, p + len), 0); part.set(mix[1].subarray(p, p + len), len);
-        aenc.encode(new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: len, numberOfChannels: 2, timestamp: Math.round((w0 + p / 48000) * 1e6), data: part }));
+        aenc.encode(mkAudio(part, len, Math.round((w0 + p / 48000) * 1e6)));
       }
       while (aenc.encodeQueueSize > 20) await new Promise(r => setTimeout(r, 4));
       onProgress?.(0.85 + 0.14 * w1 / T, 0);
@@ -260,7 +270,15 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
 // ------------------------------------------------------------ page
 export async function editorPage({ h, card, dim, toast, t, size, download, runClean, paintTasks, local }) {
   const P = load(), items = await store.list(), byId = new Map(items.map(i => [i.id, i]));
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch {} };
+  // every change goes through save(): it autosaves the project and keeps up to 100 snapshots for undo / redo
+  const hist = [JSON.stringify(P)], redoS = [];
+  const save = () => { const s = JSON.stringify(P); try { localStorage.setItem(KEY, s); } catch {} if (s !== hist[hist.length - 1]) { hist.push(s); if (hist.length > 100) hist.shift(); redoS.length = 0; } };
+  const restore = s => { for (const k of Object.keys(P)) delete P[k]; Object.assign(P, { ...fresh(), ...JSON.parse(s) }); sel = null; try { localStorage.setItem(KEY, s); } catch {} paintAll(); frame(true); };
+  const undo = () => { if (hist.length > 1) { redoS.push(hist.pop()); restore(hist[hist.length - 1]); } };
+  const redo = () => { if (redoS.length) { const s = redoS.pop(); hist.push(s); restore(s); } };
+  if (window.__pfKeys) removeEventListener("keydown", window.__pfKeys);
+  window.__pfKeys = e => { if (!(e.ctrlKey || e.metaKey) || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return; const k = e.key.toLowerCase(); if (k === "z" && !e.shiftKey) { e.preventDefault(); undo(); } else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); redo(); } };
+  addEventListener("keydown", window.__pfKeys);
   let sel = null, playing = false, now = 0, raf = 0, last = 0, exp = null;
   const vids = new Map();
   const cuesOf = id => (byId.get(id)?.cues || []).filter(c => c.end > c.start);
@@ -343,6 +361,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
 
   const addSel = h("select", {}, ...pickable.map(i => h("option", { value: i.id }, i.name)));
   const imgIn = h("input", { type: "file", accept: "image/*", hidden: true, onchange: async e => { const f = e.target.files[0]; if (!f) return; if (f.size > 4 * 2 ** 20) return toast(L("الصورة أكبر من 4 ميجابايت", "Picture over 4 MB")); const src = await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(f); }); const x = { id: uid(), src, start: now, dur: 3, x: 0.05, y: 0.05, w: 0.2 }; P.images.push(x); sel = { kind: "image", id: x.id }; save(); paintAll(); frame(true); } });
+  const projIn = h("input", { type: "file", accept: ".json,application/json", hidden: true, onchange: async e => { const f = e.target.files[0]; e.target.value = ""; if (!f) return; try { const o = JSON.parse(await f.text()); if (!Array.isArray(o.clips)) throw 0; const missing = o.clips.filter(c => !byId.has(c.item)).length; if (!confirm(L("استبدال المشروع الحالي؟", "Replace the current project?"))) return; restore(JSON.stringify(o)); save(); toast(missing ? L(`${missing} مقطع ملفه غير موجود في هذه المكتبة`, `${missing} clip(s) use files that are not in this library`) : L("فُتح المشروع", "Project opened")); } catch { toast(L("ملف مشروع غير صالح", "Not a valid project file")); } } });
   const opt = (v, a, b) => h("option", { value: v }, L(a, b));
   const sTrans = h("select", { onchange: e => { P.trans = e.target.value; save(); frame(true); } }, opt("none", "بلا انتقال", "No transition"), opt("dip", "انتقال عبر الأسود", "Dip to black"), opt("cross", "تلاشٍ متقاطع", "Cross-fade"));
   const sRes = h("select", { onchange: e => { P.res = e.target.value; save(); } }, opt("source", "دقة المصدر (حتى 4K)", "Source size (up to 4K)"), opt("1080", "1080p", "1080p"), opt("720", "720p", "720p"));
@@ -369,7 +388,10 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
       h("button", { onclick: async () => { const it = byId.get(addSel.value); if (!it) return toast(L("المكتبة فارغة", "The library is empty")); const v = document.createElement("video"); v.src = URL.createObjectURL(await store.file(it)); await new Promise(ok => { v.onloadedmetadata = ok; v.onerror = ok; setTimeout(ok, 4000); }); const d = v.duration > 0 && isFinite(v.duration) ? v.duration : 60; URL.revokeObjectURL(v.src); const c = { id: uid(), item: it.id, name: it.name, from: 0, to: d, speed: 1, vol: 1, clean: null }; P.clips.push(c); sel = { kind: "clip", id: c.id }; save(); paintAll(); frame(true); } }, L("إضافة مقطع", "Add clip")),
       h("button", { onclick: () => { const x = { id: uid(), text: L("نص جديد", "New text"), start: now, dur: 3, x: 0.1, y: 0.1, size: 0.07, color: "#ffd400" }; P.texts.push(x); sel = { kind: "text", id: x.id }; save(); paintAll(); frame(true); } }, L("إضافة نص", "Add text")),
       h("button", { onclick: () => imgIn.click() }, L("إضافة صورة", "Add picture")), imgIn,
-      h("button", { onclick: () => { if (confirm(L("مسح المشروع؟", "Clear the project?"))) { Object.assign(P, fresh()); sel = null; save(); paintAll(); frame(true); } } }, L("مشروع جديد", "New project")))),
+      h("button", { onclick: () => { if (confirm(L("مسح المشروع؟", "Clear the project?"))) { Object.assign(P, fresh()); sel = null; save(); paintAll(); frame(true); } } }, L("مشروع جديد", "New project")),
+      h("button", { title: "Ctrl+Z", onclick: undo }, "↶ " + L("تراجع", "Undo")), h("button", { title: "Ctrl+Y", onclick: redo }, "↷ " + L("إعادة", "Redo")),
+      h("button", { onclick: () => download(new Blob([JSON.stringify(P)], { type: "application/json" }), "PureFlash-project.json") }, L("حفظ المشروع كملف", "Save project file")),
+      h("button", { onclick: () => projIn.click() }, L("فتح مشروع", "Open project file")), projIn)),
     card(h("h2", {}, L("التصدير", "Export")), h("div", { className: "row" }, sTrans, sRes, sFps, h("label", { className: "chk" }, sSubs, " " + L("حرق الترجمة", "Burn subtitles"))),
       dim(L("الدقة والمعدل بحسب قدرة ترميز هذا الجهاز؛ لا رفع اصطناعي للدقة. التصدير يعمل إطارًا بإطار ويكتب مباشرة إلى القرص.", "Size and rate follow this device's encoder; no artificial upscaling. Export works frame by frame and writes straight to disk.")),
       h("div", { className: "row" }, expBtn, cancelBtn), prog, eta, outBox)];
