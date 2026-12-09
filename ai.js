@@ -55,7 +55,7 @@ export async function load(ep, { onStatus, onBytes, threads, usePipeline = true 
       onStatus?.("model");
       const { GpuBandit } = await import("./gpugru.js");
       const gb = await GpuBandit.create(ort, { onBytes, onStatus });
-      const session = { run: async ({ spec }) => ({ stems: { data: await gb.run(spec.data, spec.dims[3]) } }) };
+      const session = { gb, run: async ({ spec }) => ({ stems: { data: await gb.run(spec.data, spec.dims[3]) } }) };
       return { ort, session, ep, threads: 1, pipeline: true };
     } catch (e) { log("session", "gpu pipeline unavailable, using the plain graph", String(e && e.message || e).slice(0, 160)); }
   }
@@ -71,26 +71,34 @@ export async function load(ep, { onStatus, onBytes, threads, usePipeline = true 
 }
 
 // channels: Float32Array[] at 48 kHz. Returns the same channels with the music taken out (speech + effects).
-export async function removeMusic(engine, channels, { onProgress, signal, hop = HOP } = {}) {
+// shard {k, n}: only every n-th (window, channel) job, starting at k, is computed and the raw sums are returned ({sum, weight} per channel):
+// several workers, each with its own GPU pipeline, then share one file (the page JS of one pipeline leaves the GPU idle part of the time).
+export async function removeMusic(engine, channels, { onProgress, signal, hop = HOP, shard } = {}) {
   const { ort, session } = engine, n = channels[0].length;
   const starts = []; for (let s = 0; s === 0 || s + hop < n; s += hop) starts.push(s);
+  const jobs = []; for (const s of starts) for (let c = 0; c < channels.length; c++) jobs.push([s, c]);
+  const mine = shard ? jobs.filter((_, i) => i % shard.n === shard.k) : jobs;
   const fade = Float32Array.from({ length: WINDOW }, (_, i) => Math.sin(Math.PI * (i + 0.5) / WINDOW) ** 2);
-  const sum = channels.map(() => new Float32Array(n)), weight = new Float32Array(n);
+  const sum = channels.map(() => new Float32Array(n)), weight = channels.map(() => new Float32Array(n));
   let step = 0;
-  for (const s of starts) {
-    for (let c = 0; c < channels.length; c++) {
-      if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
-      const piece = new Float32Array(WINDOW); piece.set(channels[c].subarray(s, Math.min(n, s + WINDOW)));
-      const { data, frames } = stft(piece);
-      const out = (await session.run({ spec: new ort.Tensor("float32", data, [1, 1, BINS, frames, 2]) })).stems.data, per = BINS * frames * 2;
-      const speech = istft(out.subarray(0, per), frames, WINDOW), sfx = istft(out.subarray(2 * per, 3 * per), frames, WINDOW);
-      const len = Math.min(WINDOW, n - s);
-      for (let i = 0; i < len; i++) sum[c][s + i] += (speech[i] + sfx[i]) * fade[i];
-      step++; onProgress?.(step / (starts.length * channels.length));
-    }
-    for (let i = 0, len = Math.min(WINDOW, n - s); i < len; i++) weight[s + i] += fade[i];
+  // the next window goes to the GPU before the CPU finishes the previous one (inverse STFT + overlap-add), so the two overlap in time
+  const launch = ([s, c]) => {
+    const piece = new Float32Array(WINDOW); piece.set(channels[c].subarray(s, Math.min(n, s + WINDOW)));
+    const { data, frames } = stft(piece);
+    return { s, c, frames, run: session.run({ spec: new ort.Tensor("float32", data, [1, 1, BINS, frames, 2]) }) };
+  };
+  let next = mine.length ? launch(mine[0]) : null;
+  for (let k = 0; k < mine.length; k++) {
+    if (signal?.aborted) { next?.run.catch(() => {}); throw new DOMException("cancelled", "AbortError"); }
+    const cur = next, out = (await cur.run).stems.data, { s, c, frames } = cur, per = BINS * frames * 2;
+    next = k + 1 < mine.length ? launch(mine[k + 1]) : null;
+    const speech = istft(out.subarray(0, per), frames, WINDOW), sfx = istft(out.subarray(2 * per, 3 * per), frames, WINDOW);
+    const len = Math.min(WINDOW, n - s);
+    for (let i = 0; i < len; i++) { sum[c][s + i] += (speech[i] + sfx[i]) * fade[i]; weight[c][s + i] += fade[i]; }
+    step++; onProgress?.(step / mine.length);
   }
-  return sum.map(ch => { for (let i = 0; i < n; i++) ch[i] /= Math.max(weight[i], 1e-6); return ch; });
+  if (shard) return { sum, weight };
+  return sum.map((ch, c) => { for (let i = 0; i < n; i++) ch[i] /= Math.max(weight[c][i], 1e-6); return ch; });
 }
 
 export function wav(channels, rate = 48000) {

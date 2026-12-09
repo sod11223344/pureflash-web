@@ -1,4 +1,6 @@
 const S = {
+  asr_to_en: ["ترجم الكلام مباشرة إلى الإنجليزية (لأي لغة، ثم ترجمها للعربية)", "Translate speech straight to English (any language; then translate to Arabic)"],
+  ab_play: ["مقارنة الأصلي والمعالج", "Compare original and processed"], ab_orig: ["الأصلي", "Original"], ab_proc: ["المعالج", "Processed"],
   mt_title: ["ترجمة إلى العربية (من الإنجليزية)", "Translate to Arabic (from English)"], mt_run: ["ترجمة الجمل بسياقها", "Translate sentences in context"], mt_job: ["الترجمة", "Translation"], mt_back: ["استعادة النص الأصلي", "Restore the original text"], no_cues: ["لا توجد ترجمة لتُترجم: فرّغ الكلام أو افتح ملف ترجمة", "No subtitles to translate: transcribe or open a subtitle file"],
   mt_note: ["نموذج صغير يعمل على جهازك (نحو 116 ميجابايت، مرة واحدة) للإنجليزية → العربية فقط. تُجمع أجزاء الجملة قبل الترجمة ثم تُوزَّع على التوقيت الأصلي. جودته دون محرك الكمبيوتر.", "A small on-device model (about 116 MB, once), English → Arabic only. Pieces of a sentence are joined before translating, then spread back over the original timing. Quality is below the computer engine."],
   asr_title: ["التعرف على الكلام (Whisper Base)", "Speech recognition (Whisper Base)"], asr_run: ["تفريغ الكلام إلى ترجمة", "Transcribe to subtitles"], asr_job: ["التعرف على الكلام", "Speech recognition"],

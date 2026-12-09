@@ -11,10 +11,12 @@ addEventListener("message", async ({ data }) => {
   let stage = "model";
   try {
     if (!engine || engine.ep !== data.ep || (data.threads && engine.threads !== data.threads)) { say({ type: "stage", stage: "model" }); engine = await ai.load(data.ep, { threads: data.threads, onBytes: n => say({ type: "bytes", n }) }); }
+    if (data.tune && engine.session.gb) Object.assign(engine.session.gb, data.tune);
     stage = "process"; say({ type: "stage", stage });
     const t0 = performance.now();
-    const clean = await ai.removeMusic(engine, data.channels, { hop: data.hop || undefined, signal: { get aborted() { return cancelled; } }, onProgress: p => say({ type: "progress", p }) });
-    say({ type: "done", channels: clean, took: (performance.now() - t0) / 1000 }, clean.map(c => c.buffer));
+    const clean = await ai.removeMusic(engine, data.channels, { hop: data.hop || undefined, shard: data.shard, signal: { get aborted() { return cancelled; } }, onProgress: p => say({ type: "progress", p }) });
+    if (data.shard) say({ type: "done", raw: clean, took: (performance.now() - t0) / 1000 }, [...clean.sum, ...clean.weight].map(c => c.buffer));
+    else say({ type: "done", prof: { ...engine.session.gb?.prof, ...engine.prof }, channels: clean, took: (performance.now() - t0) / 1000 }, clean.map(c => c.buffer));
   } catch (e) {
     say({ type: "error", stage: e.stage || stage, name: e.name, message: String(e && e.message || e) });
   }

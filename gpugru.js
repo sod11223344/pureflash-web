@@ -42,35 +42,35 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   }
 }`;
 
-const STEP = /* wgsl */`
+const STEP = R => /* wgsl */`
 struct S { seq: u32, b: u32, step: u32, pad: u32 };
 @group(0) @binding(0) var<storage, read> G: array<f32>;
 @group(0) @binding(1) var<storage, read> Rt: array<f32>;
 @group(0) @binding(2) var<storage, read> bR: array<f32>;
 @group(0) @binding(3) var<storage, read_write> Y: array<f32>;
 @group(0) @binding(4) var<uniform> p: S;
-var<workgroup> hs: array<f32, 1024>;
+var<workgroup> hs: array<f32, ${R * 256}>;
 fn sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
-  let j = li.x; let d = wg.y; let b0 = wg.x * 4u;
+  let j = li.x; let d = wg.y; let b0 = wg.x * ${R}u;
   var t = p.step; if (d == 1u) { t = p.seq - 1u - p.step; }
   var tp = 0u; if (p.step > 0u) { if (d == 0u) { tp = t - 1u; } else { tp = t + 1u; } }
-  for (var r = 0u; r < 4u; r++) {
+  for (var r = 0u; r < ${R}u; r++) {
     var v = 0.0;
     if (p.step > 0u && b0 + r < p.b) { v = Y[((tp * 2u + d) * p.b + b0 + r) * 256u + j]; }
     hs[r * 256u + j] = v;
   }
   workgroupBarrier();
-  var az: array<f32, 4>; var ar: array<f32, 4>; var an: array<f32, 4>;
+  var az: array<f32, ${R}>; var ar: array<f32, ${R}>; var an: array<f32, ${R}>;
   let base = d * 256u * 768u;
   for (var k = 0u; k < 256u; k++) {
     let o = base + k * 768u + j;
     let wz = Rt[o]; let wr = Rt[o + 256u]; let wn = Rt[o + 512u];
-    for (var r = 0u; r < 4u; r++) { let h = hs[r * 256u + k]; az[r] += wz * h; ar[r] += wr * h; an[r] += wn * h; }
+    for (var r = 0u; r < ${R}u; r++) { let h = hs[r * 256u + k]; az[r] += wz * h; ar[r] += wr * h; an[r] += wn * h; }
   }
   let bz = bR[d * 768u + j]; let br = bR[d * 768u + 256u + j]; let bn = bR[d * 768u + 512u + j];
-  for (var r = 0u; r < 4u; r++) {
+  for (var r = 0u; r < ${R}u; r++) {
     let row = b0 + r;
     if (row < p.b) {
       let g = ((d * p.seq + t) * p.b + row) * 768u;
@@ -82,7 +82,70 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   }
 }`;
 
+// Same recurrence, K split over 4 thread groups (64 hidden units x 4 K-slices per workgroup): 4x more workgroups, 4x shorter serial loop per thread.
+const STEP2 = (R, H) => /* wgsl */`
+${H ? "enable f16;" : ""}
+struct S { seq: u32, b: u32, step: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> G: array<f32>;
+@group(0) @binding(1) var<storage, read> Rt: array<${H ? "f16" : "f32"}>;
+@group(0) @binding(2) var<storage, read> bR: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(4) var<uniform> p: S;
+var<workgroup> hs: array<f32, ${R * 256}>;
+var<workgroup> part: array<f32, ${4 * 3 * R * 64}>;
+fn sig(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let d = wg.y; let b0 = wg.x * ${R}u; let jl = li.x % 64u; let ks = li.x / 64u; let j = wg.z * 64u + jl;
+  var t = p.step; if (d == 1u) { t = p.seq - 1u - p.step; }
+  var tp = 0u; if (p.step > 0u) { if (d == 0u) { tp = t - 1u; } else { tp = t + 1u; } }
+  for (var r = 0u; r < ${R}u; r++) {
+    var v = 0.0;
+    if (p.step > 0u && b0 + r < p.b) { v = Y[((tp * 2u + d) * p.b + b0 + r) * 256u + li.x]; }
+    hs[r * 256u + li.x] = v;
+  }
+  workgroupBarrier();
+  var az: array<f32, ${R}>; var ar: array<f32, ${R}>; var an: array<f32, ${R}>;
+  let base = d * 256u * 768u;
+  for (var k = ks * 64u; k < ks * 64u + 64u; k++) {
+    let o = base + k * 768u + j;
+    let wz = f32(Rt[o]); let wr = f32(Rt[o + 256u]); let wn = f32(Rt[o + 512u]);
+    for (var r = 0u; r < ${R}u; r++) { let h = hs[r * 256u + k]; az[r] += wz * h; ar[r] += wr * h; an[r] += wn * h; }
+  }
+  for (var r = 0u; r < ${R}u; r++) {
+    part[((ks * ${R}u + r) * 3u + 0u) * 64u + jl] = az[r]; part[((ks * ${R}u + r) * 3u + 1u) * 64u + jl] = ar[r]; part[((ks * ${R}u + r) * 3u + 2u) * 64u + jl] = an[r];
+  }
+  workgroupBarrier();
+  if (ks != 0u) { return; }
+  let bz = bR[d * 768u + j]; let br = bR[d * 768u + 256u + j]; let bn = bR[d * 768u + 512u + j];
+  for (var r = 0u; r < ${R}u; r++) {
+    let row = b0 + r;
+    if (row < p.b) {
+      var sz = bz; var sr = br; var sn = bn;
+      for (var q = 0u; q < 4u; q++) {
+        sz += part[((q * ${R}u + r) * 3u + 0u) * 64u + jl]; sr += part[((q * ${R}u + r) * 3u + 1u) * 64u + jl]; sn += part[((q * ${R}u + r) * 3u + 2u) * 64u + jl];
+      }
+      let g = ((d * p.seq + t) * p.b + row) * 768u;
+      let z = sig(G[g + j] + sz);
+      let rg = sig(G[g + 256u + j] + sr);
+      let n = tanh(G[g + 512u + j] + rg * sn);
+      Y[((t * 2u + d) * p.b + row) * 256u + j] = (1.0 - z) * n + z * hs[r * 256u + j];
+    }
+  }
+}`;
+
 const U = GPUBufferUsage;
+// float32 -> IEEE half bits (round to nearest even), packed into a Uint16Array
+function toHalf(a) {
+  const f = new Float32Array(1), u = new Uint32Array(f.buffer), out = new Uint16Array(a.length + (a.length & 1));
+  for (let i = 0; i < a.length; i++) {
+    f[0] = a[i]; const x = u[0], s = (x >>> 16) & 0x8000; let e = ((x >>> 23) & 0xff) - 127 + 15, m = x & 0x7fffff;
+    if (e >= 31) out[i] = s | 0x7c00;
+    else if (e <= 0) { if (e < -10) out[i] = s; else { m |= 0x800000; const sh = 14 - e; let h = m >> sh; if ((m >> (sh - 1)) & 1 && ((m & ((1 << (sh - 1)) - 1)) || (h & 1))) h++; out[i] = s | h; } }
+    else { let h = (e << 10) | (m >> 13); const r = m & 0x1fff; if (r > 0x1000 || (r === 0x1000 && (h & 1))) h++; out[i] = s | h; }
+  }
+  return out;
+}
 
 export class GpuBandit {
   static async create(ort, { base = "models/seg/", onBytes, onStatus } = {}) {
@@ -125,11 +188,13 @@ export class GpuBandit {
     const f = new Float32Array(wts.buffer, wts.byteOffset, wts.byteLength / 4);
     self.w = self.plan.grus.map(g => {
       let o = g.w / 4; const take = n => { const v = f.subarray(o, o + n); o += n; return mk(v); };
-      return { Wt: take(2 * 128 * 768), bW: take(2 * 768), Rt: take(2 * 256 * 768), bR: take(2 * 768) };
+      const r = { Wt: take(2 * 128 * 768), bW: take(2 * 768), Rt: take(2 * 256 * 768), bR: take(2 * 768) };
+      if (dev.features.has("shader-f16")) { o = g.w / 4 + 2 * 128 * 768 + 2 * 768; r.Rt16 = mk(toHalf(f.subarray(o, o + 2 * 256 * 768))); }
+      return r;
     });
     const mod = code => dev.createShaderModule({ code });
     self.gemm = dev.createComputePipeline({ layout: "auto", compute: { module: mod(GEMM), entryPoint: "main" } });
-    self.step = dev.createComputePipeline({ layout: "auto", compute: { module: mod(STEP), entryPoint: "main" } });
+    self.mod = mod; self.steps = {}; self.R = 4; self.split = true; self.half = false;
     self.uni = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
     self.G = null; self.yieldMs = 0; self.slice = 32;
     // last use of every tensor, to free GPU memory early
@@ -140,16 +205,30 @@ export class GpuBandit {
     return self;
   }
 
+  stepPipe(R) { const H = this.half && this.dev.features.has("shader-f16"), k = R + (this.split ? "s" : "") + (H ? "h" : ""); return this.steps[k] ||= this.dev.createComputePipeline({ layout: "auto", compute: { module: this.mod((this.split ? STEP2 : STEP)(R, H)), entryPoint: "main" } }); }
+
   gru(k, xt) {
+    const R = this.R, step = this.stepPipe(R);
     const dev = this.dev, [seq, b] = xt.dims, rows = seq * b, w = this.w[k];
     const gSize = 2 * rows * 768 * 4;
     if (!this.G || this.G.size < gSize) { this.G?.destroy(); this.G = dev.createBuffer({ size: gSize, usage: U.STORAGE }); }
-    const ySize = seq * 2 * b * 256 * 4, Y = dev.createBuffer({ size: ySize, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST });
-    const ub = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
-    dev.queue.writeBuffer(ub, 0, new Uint32Array([rows, 128, 768, 0]));
-    const steps = dev.createBuffer({ size: seq * 256, usage: U.UNIFORM | U.COPY_DST });
-    const sd = new Uint32Array(seq * 64); for (let s = 0; s < seq; s++) { sd[s * 64] = seq; sd[s * 64 + 1] = b; sd[s * 64 + 2] = s; }
-    dev.queue.writeBuffer(steps, 0, sd);
+    // buffers and bind groups are reused from window to window: creating ~3500 of them per window made long runs slower and heavier
+    const ySize = seq * 2 * b * 256 * 4, pool = (this.pool ||= new Map()).get(ySize) || (this.pool.set(ySize, []), this.pool.get(ySize));
+    const Y = pool.pop() || dev.createBuffer({ size: ySize, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST });
+    const cache = (this.cache ||= new WeakMap()); let perY = cache.get(Y); if (!perY) cache.set(Y, perY = new Map());
+    const ukey = "u" + rows, ub = (this.ubs ||= new Map()).get(ukey) || (() => { const u = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST }); dev.queue.writeBuffer(u, 0, new Uint32Array([rows, 128, 768, 0])); this.ubs.set(ukey, u); return u; })();
+    const skey = seq + "x" + b, steps = (this.stepBufs ||= new Map()).get(skey) || (() => {
+      const u = dev.createBuffer({ size: seq * 256, usage: U.UNIFORM | U.COPY_DST }), sd = new Uint32Array(seq * 64);
+      for (let s = 0; s < seq; s++) { sd[s * 64] = seq; sd[s * 64 + 1] = b; sd[s * 64 + 2] = s; }
+      dev.queue.writeBuffer(u, 0, sd); this.stepBufs.set(skey, u); return u; })();
+    const gkey = k + "|" + skey + "|" + R + this.split + this.half; let groups = perY.get(gkey);
+    if (!groups || groups.G !== this.G) {
+      groups = []; groups.G = this.G;
+      for (let s = 0; s < seq; s++) groups.push(dev.createBindGroup({ layout: step.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.G } }, { binding: 1, resource: { buffer: (this.half && w.Rt16) ? w.Rt16 : w.Rt } }, { binding: 2, resource: { buffer: w.bR } },
+        { binding: 3, resource: { buffer: Y } }, { binding: 4, resource: { buffer: steps, offset: s * 256, size: 16 } }] }));
+      perY.set(gkey, groups);
+    }
     let enc = dev.createCommandEncoder(), pass = enc.beginComputePass();
     pass.setPipeline(this.gemm);
     pass.setBindGroup(0, dev.createBindGroup({ layout: this.gemm.getBindGroupLayout(0), entries: [
@@ -159,17 +238,14 @@ export class GpuBandit {
     pass.end(); dev.queue.submit([enc.finish()]);
     // the recurrence is submitted in slices of SLICE steps: the GPU can switch to the page's own drawing between slices
     for (let s0 = 0; s0 < seq; s0 += this.slice) {
-      enc = dev.createCommandEncoder(); pass = enc.beginComputePass(); pass.setPipeline(this.step);
+      enc = dev.createCommandEncoder(); pass = enc.beginComputePass(); pass.setPipeline(step);
       for (let s = s0; s < Math.min(seq, s0 + this.slice); s++) {
-        pass.setBindGroup(0, dev.createBindGroup({ layout: this.step.getBindGroupLayout(0), entries: [
-          { binding: 0, resource: { buffer: this.G } }, { binding: 1, resource: { buffer: w.Rt } }, { binding: 2, resource: { buffer: w.bR } },
-          { binding: 3, resource: { buffer: Y } }, { binding: 4, resource: { buffer: steps, offset: s * 256, size: 16 } }] }));
-        pass.dispatchWorkgroups(Math.ceil(b / 4), 2);
+        pass.setBindGroup(0, groups[s]);
+        pass.dispatchWorkgroups(Math.ceil(b / R), 2, this.split ? 4 : 1);
       }
       pass.end(); dev.queue.submit([enc.finish()]);
     }
-    ub.destroy(); setTimeout(() => steps.destroy(), 0);
-    return this.ort.Tensor.fromGpuBuffer(Y, { dataType: "float32", dims: [seq, 2, b, 256], dispose: () => Y.destroy() });
+    return this.ort.Tensor.fromGpuBuffer(Y, { dataType: "float32", dims: [seq, 2, b, 256], dispose: (() => { let d = false; return () => { if (!d) { d = true; pool.push(Y); } }; })() });
   }
 
   // spec: Float32Array (1,1,1025,frames,2) -> stems Float32Array (3,1,1025,frames,2)
@@ -181,14 +257,16 @@ export class GpuBandit {
       if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
       const seg = this.plan.segments[i], feeds = {};
       for (const n of seg.in) feeds[n] = vals.get(n);
-      const out = await this.sessions[i].run(feeds);
+      const t1 = performance.now(), out = await this.sessions[i].run(feeds); if (this.sync) await this.dev.queue.onSubmittedWorkDone(); const t2 = performance.now();
       for (const n of seg.out) vals.set(n, out[n]);
       free(2 * i);
       if (i < this.w.length) { const g = this.plan.grus[i]; vals.set(g.y, this.gru(i, vals.get(g.x))); free(2 * i + 1); }
+      if (this.sync) await this.dev.queue.onSubmittedWorkDone();
+      const t3 = performance.now(), p = this.prof ||= { seg: 0, gru: 0, seg16: 0, runs: 0 }; if (i === 16) p.seg16 += t2 - t1; else p.seg += t2 - t1; p.gru += t3 - t2; if (this.sync) (p.each ||= {})[i] = ((p.each[i] || 0) + t2 - t1 + 0); if (this.sync) (p.geach ||= {})[i] = ((p.geach[i] || 0) + t3 - t2);
       if (this.yieldMs) { await this.dev.queue.onSubmittedWorkDone(); await new Promise(r => setTimeout(r, this.yieldMs)); }   // let the page draw between GPU bursts
       onProgress?.((i + 1) / this.sessions.length);
     }
-    result = Float32Array.from(vals.get(this.plan.outputs[0]).data);
+    const t4 = performance.now(); result = Float32Array.from(vals.get(this.plan.outputs[0]).data); (this.prof ||= {}).read = (this.prof.read || 0) + performance.now() - t4; this.prof.runs++;
     for (const t of vals.values()) t.dispose?.();
     return result;
   }

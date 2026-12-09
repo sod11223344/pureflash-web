@@ -283,6 +283,7 @@ function toMono16k(chans) {
 function asrCard(item, video) {
   const langs = [["ar", "العربية"], ["en", "English"], ["fr", "Français"], ["es", "Español"], ["de", "Deutsch"], ["it", "Italiano"], ["tr", "Türkçe"], ["ru", "Русский"], ["ja", "日本語"], ["zh", "中文"]];
   const lang = h("select", {}, h("option", { value: "" }, t("auto")), ...langs.map(([v, l]) => h("option", { value: v }, l)));
+  const toEn = h("input", { type: "checkbox" });
   const btn = h("button", { className: "primary", onclick: async () => {
     if (item.cues.length && !confirm(t("replace_subs"))) return;
     btn.disabled = true;
@@ -308,7 +309,7 @@ function asrCard(item, video) {
             else if (m.type === "done") ok(m);
             else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
           };
-          w.postMessage({ type: "asr", id, audio, offset: at, lang: lang.value || null }, [audio.buffer]);
+          w.postMessage({ type: "asr", id, audio, offset: at, lang: lang.value || null, task: toEn.checked ? "translate" : "transcribe" }, [audio.buffer]);
         });
         cues.push(...res.cues);
         job.p = Math.min(1, (at + STEP) / total); job.stage = "process";
@@ -323,7 +324,7 @@ function asrCard(item, video) {
       job.error = e.name === "AbortError" ? t("cancelled") : `${t("fail_at")} «${t("stage_" + st)}»: ${String(e.message || e).slice(0, 140)}`; toast(job.error);
     } finally { btn.disabled = false; paintTasks(); }
   } }, t("asr_run"));
-  return card(h("h2", {}, t("asr_title")), dim(t("asr_note")), h("div", { className: "row" }, lang, btn));
+  return card(h("h2", {}, t("asr_title")), dim(t("asr_note")), h("div", { className: "row" }, lang, h("label", { className: "chk" }, toEn, " " + t("asr_to_en"))), h("div", { className: "row" }, btn));
 }
 
 // ---- translation on this device: sentences are joined from the recognised pieces, translated as a whole (context), then cut back
@@ -376,6 +377,7 @@ function mtCard(item) {
         w.postMessage({ type: "mt", id, texts });
       });
       units.forEach((u, k) => {
+        if (!res[k]) return;                                            // the model failed or looped on this sentence: the source text stays
         let tr = res[k]; const lost = [];
         nums[k].forEach((n, j) => { const tag = `[${j + 1}]`; if (tr.includes(tag)) tr = tr.split(tag).join(n); else lost.push(n); });
         if (lost.length) tr += ` (${lost.join(" ")})`;                 // a number the model dropped is never lost
@@ -394,7 +396,25 @@ function mtCard(item) {
 }
 
 // ---- music removal on this device (Bandit v2 through onnxruntime-web): short clips
-let worker = null;
+const workers = [];
+// A/B listening: the original (the video) and the processed clip play together, one is muted; switching keeps the position
+function abBox(video, url, from, seconds) {
+  const proc = new Audio(url); let side = "proc", iv = 0;
+  const bA = h("button", { onclick: () => { side = "orig"; apply(); } }, t("ab_orig")), bB = h("button", { onclick: () => { side = "proc"; apply(); } }, t("ab_proc"));
+  const apply = () => { video.muted = side === "proc"; proc.muted = side !== "proc"; bA.className = side === "orig" ? "primary" : ""; bB.className = side === "proc" ? "primary" : ""; };
+  const stop = () => { clearInterval(iv); video.pause(); proc.pause(); video.muted = false; };
+  const play = h("button", { onclick: async () => {
+    stop(); video.currentTime = from; proc.currentTime = 0; apply();
+    await Promise.all([video.play(), proc.play()]);
+    iv = setInterval(() => {
+      if (video.paused || video.currentTime > from + seconds) return stop();
+      if (Math.abs(proc.currentTime - (video.currentTime - from)) > 0.08) proc.currentTime = video.currentTime - from;
+    }, 250);
+  } }, "▶ " + t("ab_play"));
+  apply();
+  return h("div", { className: "row" }, play, bA, bB);
+}
+
 async function deviceCard(item, video) {
   const caps = await probe();
   // engine by measurement: every finished run stores seconds per 4 s window for the engine used; once both are known the faster wins.
@@ -412,30 +432,41 @@ async function deviceCard(item, video) {
     try {
       const ai = await import("./ai.js"), { extract } = await import("./audio.js");
       log("process", "start", { name: item.name, size: item.size, at: +video.currentTime.toFixed(1), secs: +secs.value, ep });
-      const got = await extract(await store.file(item), video.currentTime, +secs.value, { onStage: s => { stage = s; } });
+      const startAt = video.currentTime, got = await extract(await store.file(item), startAt, +secs.value, { onStage: s => { stage = s; } });
       const chans = got.channels, seconds = chans[0].length / 48000, nch = chans.length;
       stage = "model";
-      worker ||= new Worker("aiworker.js", { type: "module" });
-      const clean = await new Promise((ok, bad) => {
-        ctl.signal.addEventListener("abort", () => worker.postMessage({ type: "cancel" }));
-        worker.onerror = e => { worker = null; bad(Object.assign(new Error(e.message || "worker"), { stage })); };
-        worker.onmessage = ({ data: m }) => {
+      const N = 1;   // measured: a second GPU pipeline adds <10% once the GPU is the limit, for twice the memory
+      while (workers.length < N) workers.push(new Worker("aiworker.js", { type: "module" }));
+      const tRun = performance.now(), prog = new Array(N).fill(0), loaded = new Array(N).fill(0);
+      ctl.signal.addEventListener("abort", () => workers.forEach(w => w.postMessage({ type: "cancel" })));
+      const parts = await Promise.all(workers.slice(0, N).map((w, k) => new Promise((ok, bad) => {
+        w.onerror = e => { workers.length = 0; bad(Object.assign(new Error(e.message || "worker"), { stage })); };
+        w.onmessage = ({ data: m }) => {
           if (m.type === "log") log(m.stage, m.message, m.data);
           else if (m.type === "stage") { stage = m.stage; job.stage = stage; }
-          else if (m.type === "bytes") { job.p = Math.min(0.05, m.n / 3e9); paintTasks(); }
-          else if (m.type === "progress") { job.p = 0.05 + m.p * 0.95; job.eta = (performance.now() - tRun) / m.p * (1 - m.p) / 1000; paintTasks(); }
+          else if (m.type === "bytes") { loaded[k] = m.n; job.p = Math.min(0.05, loaded.reduce((x, y) => x + y, 0) / 3e9 / N); paintTasks(); }
+          else if (m.type === "progress") { prog[k] = m.p; const p = prog.reduce((x, y) => x + y, 0) / N; job.p = 0.05 + p * 0.95; job.eta = (performance.now() - tRun) / Math.max(p, 0.01) * (1 - p) / 1000; paintTasks(); }
           else if (m.type === "done") ok(m);
           else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage, name: m.name }));
         };
-        const tRun = performance.now();
-        worker.postMessage({ type: "run", ep, channels: chans }, chans.map(c => c.buffer));
-      });
+        const copy = N === 1 ? chans : chans.map(c => c.slice());
+        w.postMessage({ type: "run", ep, shard: N > 1 ? { k, n: N } : undefined, channels: copy }, copy.map(c => c.buffer));
+      })));
+      let clean;
+      if (N === 1) clean = { channels: parts[0].channels, took: parts[0].took };
+      else {
+        const len = parts[0].raw.sum[0].length;
+        clean = { took: Math.max(...parts.map(p => p.took)), channels: parts[0].raw.sum.map((_, c) => {
+          const out = new Float32Array(len);
+          for (let n = 0; n < len; n++) { let s = 0, wgt = 0; for (const p of parts) { s += p.raw.sum[c][n]; wgt += p.raw.weight[c][n]; } out[n] = s / Math.max(wgt, 1e-6); }
+          return out; }) };
+      }
       const took = clean.took, perWin = took / (nch * Math.max(1, Math.ceil((seconds * 48000 - 192000) / 96000) + 1));
       speed[ep] = +perWin.toFixed(2); localStorage.setItem("pf.speed", JSON.stringify(speed));
       const blob = ai.wav(clean.channels), url = URL.createObjectURL(blob);
       log("process", "done", { seconds, took: +took.toFixed(1), ep });
       job.done = true; paintTasks();
-      result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${seconds.toFixed(0)} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
+      result.replaceChildren(h("audio", { src: url, controls: true }), abBox(video, url, startAt, seconds), dim(`${seconds.toFixed(0)} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
         h("button", { onclick: () => download(blob, `${base(item.name)} no-music.wav`) }, "WAV ↓"));
     } catch (e) {
       const st = e.stage || stage;
