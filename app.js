@@ -1,0 +1,482 @@
+import * as store from "./store.js";
+import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
+import { probe, checkSTFT } from "./device.js";
+import { t, setLang, lang } from "./i18n.js";
+
+const $ = s => document.querySelector(s);
+const view = $("#view");
+const AUDIO_LIMIT_S = 15 * 60, AUDIO_LIMIT_BYTES = 300 * 2 ** 20;
+const local = new Map();          // running jobs of this device: id -> {title, p, abort, error, done}
+let bridge = { there: false, paired: false }, timer = 0, current = null;
+
+// ------------------------------------------------------------ small helpers
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k in el && k !== "list") el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false));
+  return el;
+}
+const card = (...kids) => h("div", { className: "card" }, ...kids);
+const dim = text => h("p", { className: "dim" }, text);
+// wrapped in isolation marks so "9.5 MB" keeps its order inside Arabic text
+const size = n => "⁨" + (n > 2 ** 30 ? `${(n / 2 ** 30).toFixed(1)} GB` : n > 2 ** 20 ? `${(n / 2 ** 20).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`) + "⁩";
+const clock = s => stamp(s || 0).slice(0, 8);
+function toast(text) {
+  const box = $("#toast");
+  box.replaceChildren(h("span", {}, text));
+  clearTimeout(box._t);
+  box._t = setTimeout(() => box.replaceChildren(), 3200);
+}
+function download(blob, name) {
+  const a = h("a", { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+const base = name => name.replace(/\.[^.]+$/, "");
+
+async function api(path, options = {}) {
+  const r = await fetch("api/" + path, options);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || r.status);
+  return body;
+}
+const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+async function hello() {
+  try { const r = await api("hello"); bridge = { there: r.bridge, paired: r.paired }; }
+  catch { bridge = { there: false, paired: false }; }      // static hosting: no computer engine, everything else works
+  $("#badge").textContent = bridge.paired ? t("badge_pc") : t("badge_local");
+}
+
+// ------------------------------------------------------------ importing
+async function importStream(name, type, stream, total) {
+  const item = { id: crypto.randomUUID?.() || String(Date.now()) + Math.random().toString(16).slice(2), name, type, added: Date.now(), cues: [], size: 0 };
+  const abort = new AbortController();
+  const job = { title: name, p: 0, abort };
+  local.set(item.id, job);
+  navigator.storage?.persist?.();
+  try {
+    await store.save(item, stream, n => { job.p = total ? n / total : 0; paintTasks(); }, abort.signal);
+    job.done = true;
+    return item;
+  } catch (e) {
+    job.error = abort.signal.aborted ? t("cancelled") : e.name === "QuotaExceededError" ? t("no_room") : String(e.message || e);
+    toast(job.error);
+    return null;
+  } finally { paintTasks(); }
+}
+
+async function importFiles(files) {
+  let last = null;
+  for (const f of files) {
+    if (!/^(video|audio)\//.test(f.type) && !/\.(mkv|mp4|m4v|mov|webm|mp3|m4a|wav|flac|ogg|opus|aac)$/i.test(f.name)) { toast(t("not_media")); continue; }
+    const free = await store.room();
+    if (free && free.quota - free.used < f.size * 1.05) { toast(t("no_room")); continue; }
+    toast(t("importing"));
+    last = await importStream(f.name, f.type, f.stream(), f.size) || last;
+  }
+  if (last) location.hash = "#item/" + last.id;
+}
+
+const PLATFORMS = /(^|\.)(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|fb\.watch)$/i;
+async function importLink(text) {
+  let url;
+  try { url = new URL(text.trim()); if (!/^https?:$/.test(url.protocol)) throw 0; }
+  catch { return toast(t("bad_link")); }
+  if (PLATFORMS.test(url.hostname)) {                       // a browser cannot read these pages: the paired computer's download engine can
+    if (!bridge.paired) return toast(t("platform_link"));
+    try { await post("job", { kind: "link", url: url.href }); toast(t("queued")); location.hash = "#tasks"; }
+    catch (e) { toast(e.message); }
+    return;
+  }
+  try {
+    const r = await fetch(url, { referrerPolicy: "no-referrer", credentials: "omit" });
+    const type = r.headers.get("content-type") || "";
+    if (!r.ok || !/^(video|audio)\/|octet-stream/.test(type)) return toast(t("link_not_media"));
+    const name = decodeURIComponent(url.pathname.split("/").pop() || "media") || "media";
+    const item = await importStream(name, type, r.body, +r.headers.get("content-length") || 0);
+    if (item) location.hash = "#item/" + item.id;
+  } catch { toast(t("link_cors")); }
+}
+
+// ------------------------------------------------------------ pages
+function home() {
+  const input = h("input", { type: "file", accept: "video/*,audio/*,.mkv", multiple: true, hidden: true, onchange: e => importFiles(e.target.files) });
+  const drop = h("div", { className: "drop card" },
+    h("h2", {}, t("drop_title")), dim(t("drop_note")),
+    h("button", { className: "primary", onclick: () => input.click() }, t("choose_file")), input);
+  for (const ev of ["dragover", "dragleave", "drop"]) drop.addEventListener(ev, e => {
+    e.preventDefault();
+    drop.classList.toggle("over", ev === "dragover");
+    if (ev === "drop") importFiles(e.dataTransfer.files);
+  });
+  const link = h("input", { type: "url", className: "grow", placeholder: "https://…/video.mp4", dir: "ltr" });
+  return [h("h1", {}, t("home")), drop,
+    card(h("h2", {}, t("link_title")), h("div", { className: "row" }, link, h("button", { onclick: () => importLink(link.value) }, t("fetch"))), dim(t("link_note"))),
+    card(h("h2", {}, t("status_title")), h("table", {}, ...[["f_local", "works"], ["f_subs", "works"], ["f_audio", "limited"], ["f_pc", "with_pc"], ["f_ai", "limited"], ["f_platforms", "not_ready"]]
+      .map(([f, s]) => h("tr", {}, h("td", {}, t(f)), h("td", { className: s === "works" ? "ok" : s === "not_ready" ? "bad" : "dim" }, t(s))))))];
+}
+
+async function library() {
+  const items = await store.list();
+  let theirs = [];
+  if (bridge.paired) try { theirs = (await api("items")).filter(i => !i.parent && !items.some(l => l.remote === i.id)); } catch {}
+  const fetchBack = i => async e => {
+    e.currentTarget.disabled = true;
+    const r = await fetch(`api/item/${i.id}/file`);
+    const kind = i.kind === "audio" ? "audio/mp4" : "video/mp4";
+    const saved = await importStream(i.title + (i.kind === "audio" ? ".m4a" : ".mp4"), kind, r.body, +r.headers.get("content-length") || 0);
+    if (saved) { saved.remote = i.id; await store.put(saved); render(); }
+  };
+  return [h("h1", {}, t("library")), theirs.length ? card(h("h2", {}, t("pc_library")), ...theirs.map(i => h("div", { className: "item" },
+    h("span", { className: "name" }, h("bdi", {}, i.title)), h("span", { className: "tag" }, size(i.size)), h("button", { onclick: fetchBack(i) }, t("bring_here"))))) : null,
+    card(items.length ? items.map(i => h("div", { className: "item" },
+    h("a", { href: "#item/" + i.id, className: "btn" }, t("open")),
+    h("span", { className: "name" }, h("bdi", {}, i.name)),
+    h("span", { className: "tag" }, size(i.size)),
+    h("button", { "aria-label": t("delete"), onclick: async () => { if (confirm(t("delete_q"))) { await store.remove(i); render(); } } }, "✕"))) : dim(t("empty")))];
+}
+
+async function itemPage(id, tab = "subs") {
+  const item = await store.get(id);
+  if (!item) return [h("h1", {}, t("library")), card(dim(t("empty")))];
+  const url = URL.createObjectURL(await store.file(item));
+  const video = h("video", { src: url, controls: true, playsInline: true, preload: "metadata" });
+  const line = h("div", { className: "cue-now", dir: "auto" });
+  video.addEventListener("timeupdate", () => {
+    line.textContent = item.cues.filter(c => video.currentTime >= c.start && video.currentTime < c.end).map(c => c.text).join("\n");
+  });
+  video.addEventListener("error", () => toast(t("cant_play")));
+  current = { item, video, url };
+  const panel = h("div");
+  const tabs = h("div", { className: "tabs" }, ...["subs", "cut", "ai"].map(k =>
+    h("button", { "aria-pressed": String(k === tab), onclick: e => { tab = k; [...tabs.children].forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); fill(); } }, t("tab_" + k))));
+  const fill = () => panel.replaceChildren(...(tab === "subs" ? subsPanel(item, video) : tab === "cut" ? cutPanel(item, video) : aiPanel(item, video, url)));
+  fill();
+  return [h("h1", {}, h("bdi", {}, base(item.name))), h("div", { className: "split" }, h("div", {}, h("div", { className: "stage" }, video, line)), h("div", {}, tabs, panel))];
+}
+
+function subsPanel(item, video) {
+  const rows = h("div");
+  const save = () => store.put(item);
+  const draw = () => {
+    rows.replaceChildren(...item.cues.slice(0, 400).map((c, i) => {
+      const time = key => h("input", { value: clock(c[key]) + stamp(c[key]).slice(8), dir: "ltr", inputMode: "numeric", "aria-label": t(key),
+        onchange: e => { const v = seconds(e.target.value); if (v !== null) { c[key] = v; save(); } else e.target.value = stamp(c[key]); } });
+      return h("div", { className: "cue" }, time("start"), time("end"),
+        h("textarea", { value: c.text, dir: "auto", rows: 1, onfocus: () => { video.currentTime = c.start + 0.01; }, oninput: e => { c.text = e.target.value; save(); } }),
+        h("button", { "aria-label": t("delete"), onclick: () => { item.cues.splice(i, 1); save(); draw(); } }, "✕"));
+    }), item.cues.length > 400 ? dim(t("first_400")) : "");
+  };
+  draw();
+  const pick = h("input", { type: "file", accept: ".srt,.vtt", hidden: true, onchange: async e => {
+    const cues = parse(await e.target.files[0].text());
+    if (!cues.length) return toast(t("bad_subs"));
+    item.cues = cues; save(); draw(); toast(t("loaded_n").replace("{n}", cues.length));
+  } });
+  const out = (fn, ext) => () => item.cues.length ? download(new Blob([fn(item.cues)], { type: "text/plain;charset=utf-8" }), `${base(item.name)}.${ext}`) : toast(t("no_cues"));
+  return [card(h("div", { className: "row" },
+    h("button", { onclick: () => pick.click() }, t("load_subs")), pick,
+    h("button", { onclick: () => { item.cues.push({ start: video.currentTime, end: video.currentTime + 2, text: t("new_line") }); item.cues.sort((a, b) => a.start - b.start); save(); draw(); } }, t("add_line")),
+    h("button", { onclick: () => { for (const c of item.cues) { c.start = Math.max(0, c.start - 0.5); c.end = Math.max(0.1, c.end - 0.5); } save(); draw(); } }, "−0.5s"),
+    h("button", { onclick: () => { for (const c of item.cues) { c.start += 0.5; c.end += 0.5; } save(); draw(); } }, "+0.5s"),
+    h("button", { onclick: out(toSRT, "srt") }, "SRT ↓"), h("button", { onclick: out(toVTT, "vtt") }, "VTT ↓")),
+    dim(t("subs_note"))), card(rows)];
+}
+
+function cutPanel(item, video) {
+  const marks = { a: 0, b: 0 };
+  const shown = h("p", { className: "dim" });
+  const paint = () => { shown.textContent = `${t("from")} ${clock(marks.a)} · ${t("to")} ${clock(marks.b || video.duration)}`; };
+  paint();
+  video.addEventListener("loadedmetadata", paint);
+  const range = () => [marks.a, marks.b > marks.a ? marks.b : video.duration];
+  const canRecord = !!(video.captureStream || video.mozCaptureStream) && typeof MediaRecorder === "function";
+  return [card(h("h2", {}, t("part")), h("div", { className: "row" },
+    h("button", { onclick: () => { marks.a = video.currentTime; paint(); } }, t("mark_in")),
+    h("button", { onclick: () => { marks.b = video.currentTime; paint(); } }, t("mark_out"))), shown),
+    card(h("h2", {}, t("audio_wav")), h("button", { className: "primary", onclick: () => exportWav(item, ...range()) }, t("export_audio")), dim(t("wav_note"))),
+    card(h("h2", {}, t("video_part")), h("button", { disabled: !canRecord, onclick: () => recordPart(item, video, ...range()) }, t("export_video")),
+      dim(t(canRecord ? "record_note" : "record_no")))];
+}
+
+async function exportWav(item, a, b) {
+  if (!(b > a)) return toast(t("pick_range"));
+  if (item.size > AUDIO_LIMIT_BYTES || current.video.duration > AUDIO_LIMIT_S) return toast(t("too_long"));
+  toast(t("working"));
+  const ctx = new OfflineAudioContext(2, 1, 48000);
+  let audio;
+  try { audio = await ctx.decodeAudioData(await (await store.file(item)).arrayBuffer()); }
+  catch { return toast(t("cant_decode")); }
+  const from = Math.floor(a * audio.sampleRate), to = Math.min(audio.length, Math.floor(b * audio.sampleRate));
+  const ch = Math.min(2, audio.numberOfChannels), n = to - from;
+  const buf = new DataView(new ArrayBuffer(44 + n * ch * 2));
+  const text = (o, s) => [...s].forEach((c, i) => buf.setUint8(o + i, c.charCodeAt(0)));
+  text(0, "RIFF"); buf.setUint32(4, 36 + n * ch * 2, true); text(8, "WAVEfmt "); buf.setUint32(16, 16, true);
+  buf.setUint16(20, 1, true); buf.setUint16(22, ch, true); buf.setUint32(24, audio.sampleRate, true);
+  buf.setUint32(28, audio.sampleRate * ch * 2, true); buf.setUint16(32, ch * 2, true); buf.setUint16(34, 16, true);
+  text(36, "data"); buf.setUint32(40, n * ch * 2, true);
+  const data = Array.from({ length: ch }, (_, c) => audio.getChannelData(c));
+  for (let i = 0, o = 44; i < n; i++) for (let c = 0; c < ch; c++, o += 2) buf.setInt16(o, Math.max(-1, Math.min(1, data[c][from + i])) * 32767, true);
+  download(new Blob([buf], { type: "audio/wav" }), `${base(item.name)} ${Math.round(a)}-${Math.round(b)}.wav`);
+  toast(t("done"));
+}
+
+async function recordPart(item, video, a, b) {
+  if (!(b > a)) return toast(t("pick_range"));
+  const type = ["video/mp4;codecs=avc1,mp4a", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(m => MediaRecorder.isTypeSupported(m));
+  const id = "rec" + Date.now(), job = { title: t("export_video") + " · " + item.name, p: 0 };
+  video.currentTime = a;
+  await new Promise(ok => video.addEventListener("seeked", ok, { once: true }));
+  await video.play();
+  const rec = new MediaRecorder((video.captureStream || video.mozCaptureStream).call(video), { mimeType: type, videoBitsPerSecond: 8e6 });
+  const chunks = [];
+  let cancelled = false;
+  job.abort = { abort: () => { cancelled = true; if (rec.state !== "inactive") rec.stop(); } };
+  local.set(id, job);
+  rec.ondataavailable = e => chunks.push(e.data);
+  const watch = setInterval(() => {
+    job.p = (video.currentTime - a) / (b - a);
+    if ((video.currentTime >= b || video.ended) && rec.state !== "inactive") rec.stop();
+    paintTasks();
+  }, 100);
+  rec.onstop = () => {
+    clearInterval(watch); video.pause();
+    job.done = !cancelled; job.error = cancelled ? t("cancelled") : "";
+    if (!cancelled) download(new Blob(chunks, { type }), `${base(item.name)} part.${type.includes("mp4") ? "mp4" : "webm"}`);
+    paintTasks();
+  };
+  rec.start(1000);
+  toast(t("recording"));
+}
+
+// ------------------------------------------------------------ AI: this device (not ready) and the paired computer (works)
+function aiPanel(item, video, localUrl) {
+  const box = h("div");
+  const draw = async () => {
+    const parts = [await deviceCard(item, video)];
+    if (!bridge.there) parts.push(card(h("h2", {}, t("pc_engine")), dim(t("pc_absent"))));
+    else if (!bridge.paired) {
+      const code = h("input", { inputMode: "numeric", maxLength: 6, className: "grow", dir: "ltr", placeholder: "000000" });
+      parts.push(card(h("h2", {}, t("pc_engine")), dim(t("pair_note")), h("div", { className: "row" }, code,
+        h("button", { className: "primary", onclick: async () => {
+          try { await post("pair", { code: code.value }); await hello(); draw(); } catch { toast(t("wrong_code")); }
+        } }, t("pair")))));
+    } else parts.push(await pcCard(item, video, localUrl, draw));
+    box.replaceChildren(...parts);
+  };
+  draw();
+  return [box];
+}
+
+// ---- music removal on this device (Bandit v2 through onnxruntime-web): short clips
+let engine = null;
+async function deviceCard(item, video) {
+  const caps = await probe();
+  const ep = caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
+  const secs = h("select", {}, ...[10, 20, 30].map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
+  const result = h("div");
+  const run = h("button", { className: "primary", disabled: !ep || item.size > AUDIO_LIMIT_BYTES, onclick: async () => {
+    run.disabled = true; result.replaceChildren();
+    const id = "ai" + Date.now(), ctl = new AbortController(), job = { title: t("ondev_job") + " · " + item.name, p: 0, abort: ctl };
+    local.set(id, job); toast(t("ondev_loading"));
+    try {
+      const ai = await import("./ai.js");
+      if (!engine || engine.ep !== ep) engine = await ai.load(ep, { onBytes: n => { job.p = Math.min(0.05, n / 3e9); paintTasks(); } });
+      const audio = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(await (await store.file(item)).arrayBuffer());
+      const from = Math.floor(video.currentTime * 48000), to = Math.min(audio.length, from + (+secs.value) * 48000);
+      if (to - from < 48000) throw new Error(t("pick_range"));
+      const chans = [...Array(Math.min(2, audio.numberOfChannels)).keys()].map(c => audio.getChannelData(c).slice(from, to));
+      const t0 = performance.now();
+      const clean = await ai.removeMusic(engine, chans, { signal: ctl.signal, onProgress: p => { job.p = 0.05 + p * 0.95; paintTasks(); } });
+      const took = (performance.now() - t0) / 1000, blob = ai.wav(clean), url = URL.createObjectURL(blob);
+      job.done = true; paintTasks();
+      result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${(to - from) / 48000} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
+        h("button", { onclick: () => download(blob, `${base(item.name)} no-music.wav`) }, "WAV ↓"));
+    } catch (e) {
+      job.error = e.name === "AbortError" ? t("cancelled") : String(e.message || e).slice(0, 120); toast(job.error);
+    } finally { run.disabled = false; paintTasks(); }
+  } });
+  return card(h("h2", {}, t("on_device")), dim(ep ? `${t("engine_is")} ${ep}` : t("no_engine")),
+    h("div", { className: "row" }, secs, run.appendChild(document.createTextNode(t("ondev_run"))) && run), result,
+    dim(t("ondev_note")), !caps.threads && ep === "wasm" ? dim(t("single_thread")) : "");
+}
+
+async function upload(item) {
+  const file = await store.file(item);
+  const job = { title: t("sending") + " · " + item.name, p: 0 };
+  local.set("up" + item.id, job);
+  const name = /\.[a-z0-9]{2,4}$/i.test(item.name) ? item.name : item.name + (item.type.startsWith("audio") ? ".m4a" : ".mp4");
+  return new Promise((ok, bad) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "api/upload?name=" + encodeURIComponent(name));
+    x.upload.onprogress = e => { job.p = e.loaded / e.total; paintTasks(); };
+    x.onload = () => {
+      const r = JSON.parse(x.responseText || "{}");
+      if (x.status === 200) { job.done = true; paintTasks(); ok(r); } else { job.error = r.error; paintTasks(); bad(new Error(r.error)); }
+    };
+    x.onerror = () => { job.error = t("lost"); paintTasks(); bad(new Error(t("lost"))); };
+    job.abort = { abort: () => { x.abort(); job.error = t("cancelled"); paintTasks(); } };
+    x.send(file);
+  });
+}
+
+async function pcCard(item, video, localUrl, redraw) {
+  let items = [], status = {};
+  try { [items, status] = await Promise.all([api("items"), api("status")]); }
+  catch { await hello(); return card(dim(t("lost"))); }
+  const remote = items.find(i => i.id === item.remote);
+  const rows = [h("h2", {}, t("pc_engine")), dim(`${t("pc_free")} ${size(status.free)}`)];
+  if (!remote) {
+    rows.push(h("button", { className: "primary", onclick: async e => {
+      e.currentTarget.disabled = true;
+      try { item.remote = (await upload(item)).id; await store.put(item); } catch (err) { toast(err.message); }
+      redraw();
+    } }, t("send_pc")), dim(t("send_note")));
+    return card(...rows);
+  }
+  const start = body => async () => {
+    try { const r = await post("job", { item: remote.id, ...body }); toast(r.cached ? t("already") : t("queued")); if (!r.cached) location.hash = "#tasks"; else redraw(); }
+    catch (e) { toast(e.message); }
+  };
+  rows.push(h("div", { className: "row" },
+    h("button", { disabled: !status.separation, className: remote.stems ? "" : "primary", onclick: start({ kind: "separate" }) }, t("remove_music")),
+    h("button", { disabled: !status.subtitles || !status.translation, onclick: start({ kind: "subtitles", target: "ar" }) }, t("translate_ar"))));
+  if (remote.subtitles) rows.push(h("button", { onclick: async () => {
+    const text = await (await fetch(`api/item/${remote.id}/subtitles.srt`)).text();
+    item.cues = parse(text); await store.put(item); toast(t("loaded_n").replace("{n}", item.cues.length)); render();
+  } }, t("bring_subs")));
+  if (remote.stems) rows.push(h("div", { className: "row" },
+    h("button", { onclick: start({ kind: "export" }) }, t("make_video")),
+    h("button", { onclick: start({ kind: "export", audio: true }) }, t("make_audio"))));
+  const results = items.filter(i => i.parent === remote.id);
+  const play = (src, label) => h("button", { onclick: e => {
+    const at = video.currentTime, playing = !video.paused;
+    video.src = src; video.currentTime = at; if (playing) video.play();
+    toast(label);
+  } }, label);
+  for (const r of results) rows.push(h("div", { className: "item" }, h("span", { className: "name" }, h("bdi", {}, r.title)),
+    play(`api/item/${r.id}/file`, t("processed")), h("a", { className: "btn", href: `api/item/${r.id}/file?download=1`, download: "" }, "↓")));
+  if (results.length) rows.push(play(localUrl, t("original")));
+  if (!remote.stems) rows.push(dim(t("pc_flow")));
+  return card(...rows);
+}
+
+// ------------------------------------------------------------ tasks
+async function tasksPage() {
+  const list = h("div", { id: "tasklist" });
+  setTimeout(paintTasks, 0);
+  return [h("h1", {}, t("tasks")), list];
+}
+
+async function paintTasks() {
+  const list = $("#tasklist");
+  if (!list) return;
+  const mine = [...local.entries()].reverse().map(([id, j]) => card(
+    h("div", { className: "row" }, h("span", { className: "grow" }, h("bdi", {}, j.title)),
+      h("span", { className: j.error ? "bad" : j.done ? "ok" : "dim" }, j.error || (j.done ? t("done") : Math.round(j.p * 100) + "%")),
+      !j.done && !j.error && j.abort ? h("button", { onclick: () => j.abort.abort() }, t("cancel")) : null),
+    h("progress", { max: 1, value: j.done ? 1 : j.p || 0 })));
+  let theirs = [];
+  if (bridge.paired) {
+    try {
+      theirs = (await api("jobs")).reverse().slice(0, 20).map(j => {
+        const act = a => h("button", { onclick: async () => { await post(`job/${j.id}/${a}`, {}); paintTasks(); } }, t(a));
+        const eta = j.eta ? ` · ${t("left")} ${clock(j.eta)}` : "";
+        const speed = j.speed_x ? ` · ${j.speed_x.toFixed(1)}×` : "";
+        return card(h("div", { className: "row" }, h("span", { className: "grow" }, h("bdi", {}, `${t("job_" + j.type)} · ${j.title}`)),
+          h("span", { className: j.status === "failed" ? "bad" : j.status === "done" ? "ok" : "dim" },
+            `${t("st_" + j.status)}${j.status === "running" ? ` ${Math.round(j.progress * 100)}%${speed}${eta}` : j.code ? ` (${j.code})` : ""}`),
+          ["running", "queued", "paused"].includes(j.status) ? act("cancel") : null,
+          ["paused", "failed", "cancelled"].includes(j.status) ? act("resume") : null),
+          h("progress", { max: 1, value: j.progress || 0 }));
+      });
+    } catch { await hello(); }
+  }
+  list.replaceChildren(...(mine.length || theirs.length ? [...theirs, ...mine] : [card(dim(t("no_tasks")))]));
+}
+
+function pairBox() {
+  const code = h("input", { inputMode: "numeric", maxLength: 6, className: "grow", dir: "ltr", placeholder: "000000" });
+  return h("div", {}, dim(t("pair_note")), h("div", { className: "row" }, code, h("button", { className: "primary", onclick: async () => {
+    try { await post("pair", { code: code.value }); await hello(); render(); } catch { toast(t("wrong_code")); }
+  } }, t("pair"))));
+}
+
+// ------------------------------------------------------------ settings and device report
+async function settings() {
+  const theme = h("select", { value: "", onchange: e => { localStorage.setItem("pf.theme", e.target.value); location.reload(); } },
+    ...["system", "dark", "light"].map(v => h("option", { value: v }, t("theme_" + v))));
+  theme.value = localStorage.getItem("pf.theme") || "system";
+  const language = h("select", { onchange: e => { setLang(e.target.value); location.reload(); } }, h("option", { value: "ar" }, "العربية"), h("option", { value: "en" }, "English"));
+  language.value = lang();
+  const report = h("table"), check = h("p", { className: "dim" }), space = h("p", { className: "dim" });
+  probe().then(r => {
+    const yes = v => h("td", { className: v ? "ok" : "bad" }, v ? "✓" : "✕");
+    report.replaceChildren(...["secure", "webgpu", "wasm", "simd", "threads", "webcodecs", "opfs", "serviceWorker", "recorder"]
+      .map(k => h("tr", {}, h("td", {}, t("cap_" + k)), yes(r[k]))),
+      h("tr", {}, h("td", {}, t("cap_cores")), h("td", { dir: "ltr" }, `${r.cores}${r.memoryHint ? ` · ≥${r.memoryHint} GB` : ""}`)),
+      h("tr", {}, h("td", {}, t("cap_engine")), h("td", { dir: "ltr" }, r.engine + (r.webgpu ? ` · buffer ${size(r.gpuBuffer)}${r.gpuF16 ? " · f16" : ""}` : ""))));
+  });
+  store.room().then(r => { space.textContent = r ? `${t("used")} ${size(r.used)} / ${size(r.quota)}` : t("unknown"); });
+  return [h("h1", {}, t("settings")),
+    card(h("div", { className: "row" }, h("span", { className: "grow" }, t("theme")), theme), h("div", { className: "row" }, h("span", { className: "grow" }, t("language")), language)),
+    bridge.there ? card(h("h2", {}, t("pc_engine")), bridge.paired ? h("p", { className: "ok" }, t("badge_pc")) : pairBox()) : null,
+    card(h("h2", {}, t("storage")), space, dim(t("storage_note"))),
+    card(h("h2", {}, t("device")), report,
+      h("button", { onclick: async () => {
+        check.textContent = t("working");
+        try { const r = await checkSTFT(); check.textContent = `STFT: ${t("max_error")} ${r.worst.toExponential(1)} · ${t("round_trip")} ${r.roundTripDb.toFixed(0)} dB · ${r.ms.toFixed(0)} ms`; }
+        catch (e) { check.textContent = String(e.message || e); }
+      } }, t("run_check")), check),
+    card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
+}
+
+// ------------------------------------------------------------ router
+const ICONS = {
+  home: "M3 11 12 4l9 7M5 10v10h14V10", library: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  tasks: "M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1", settings: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2",
+};
+function nav(page) {
+  $("#nav").replaceChildren(...Object.entries(ICONS).map(([k, d]) => {
+    const a = h("a", { href: "#" + k });
+    a.innerHTML = `<svg viewBox="0 0 24 24"><path d="${d}"/></svg>`;
+    a.append(t(k));
+    if (k === page || (page === "item" && k === "library")) a.setAttribute("aria-current", "page");
+    return a;
+  }));
+}
+
+let turn = 0;
+async function render() {
+  const [page, id] = (location.hash.slice(1) || "home").split("/");
+  const mine = ++turn;
+  nav(page);
+  clearInterval(timer);
+  if (current) { current.video.pause(); URL.revokeObjectURL(current.url); current = null; }
+  const pages = { home, library, tasks: tasksPage, settings, item: () => itemPage(id) };
+  let nodes;
+  try { nodes = await (pages[page] || home)(); }
+  catch (e) { nodes = [card(h("p", { className: "bad" }, String(e.message || e)))]; }
+  if (mine !== turn) return;
+  view.replaceChildren(...nodes);
+  view.classList.remove("in"); void view.offsetWidth; view.classList.add("in");
+  if (page === "tasks") timer = setInterval(paintTasks, 1000);
+}
+
+// bolts behind everything, placed once
+for (let i = 0; i < 18; i++) {
+  const b = document.createElement("i");
+  b.style.cssText = `left:${(i * 53) % 97}%;top:${(i * 31) % 93}%;transform:rotate(${(i % 5) * 9 - 18}deg) scale(${0.6 + (i % 4) * 0.25})`;
+  $("#bolts").append(b);
+}
+addEventListener("hashchange", render);
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => e.preventDefault());
+setTimeout(() => $("#strike")?.remove(), 1500);
+if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
+await hello();
+render();

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>PureFlash Web</title>
+  <!-- painted before anything loads: never a white flash -->
+  <style>html{background:#0a0a0b;color:#f4f4f5}html[data-theme=light]{background:#f4f2ea;color:#17171a}</style>
+  <script src="boot.js"></script>
+  <meta name="theme-color" content="#0a0a0b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="bolts" aria-hidden="true"></div>
+  <div id="strike" aria-hidden="true">
+    <svg viewBox="0 0 120 200"><path d="M74 4 14 112h40L40 196l66-118H64L74 4z"/></svg>
+    <b>PureFlash</b>
+  </div>
+  <header><img src="icons/icon-192.png" alt="" width="34" height="34"><b>PureFlash</b><span id="badge"></span></header>
+  <nav id="nav"></nav>
+  <main id="view"></main>
+  <div id="toast" role="status"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

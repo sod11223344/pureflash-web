@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PureFlash Web: licences and notices</title>
+<style>html{background:#0a0a0b;color:#f4f4f5;font:15px/1.6 system-ui,sans-serif}body{max-width:760px;margin:0 auto;padding:20px}a{color:#ffd600}h1::after{content:"";display:block;width:34px;height:3px;background:#ffd600}code{background:#1f1f22;padding:1px 5px;border-radius:4px}</style>
+</head>
+<body>
+<h1>Licences and notices</h1>
+<p>PureFlash Web runs entirely in your browser. Your files are not uploaded anywhere.</p>
+
+<h2>Music-removal model (Bandit v2)</h2>
+<ul>
+<li>Files <code>models/bandit_core_gpu.*.bin</code> are the neural core of <b>Bandit v2</b> (multilingual cinematic audio source separation) converted to ONNX.</li>
+<li><b>Weights:</b> © the Bandit v2 authors (Karn N. Watcharasupat, Chih-Wei Wu, Iroro Orife), published at Zenodo, DOI 10.5281/zenodo.12701995, licensed <b>CC BY-SA 4.0</b>
+(<a href="https://creativecommons.org/licenses/by-sa/4.0/">licence text</a>). Trained on the Divide and Remaster v3 dataset (arXiv:2407.07275), also CC BY-SA 4.0.</li>
+<li><b>Changes made:</b> the weights were not altered. The network was exported to ONNX (spectrogram transforms kept outside the graph), constants were folded, and the Split operators were given explicit sizes so that WebGPU can run the graph.
+Because these files are an adaptation of the weights, they are shared under the same licence, <b>CC BY-SA 4.0</b>.</li>
+<li><b>Code:</b> the model architecture is from kwatcharasupat/bandit-v2, Apache License 2.0.</li>
+</ul>
+
+<h2>ONNX Runtime Web</h2>
+<p>Files under <code>vendor/ort/</code>: onnxruntime-web 1.31.1, © Microsoft Corporation, MIT licence.</p>
+
+<h2>PureFlash</h2>
+<p>The interface code of this site is © PureFlash. All rights reserved unless stated otherwise. This is a private test release.</p>
+</body>
+</html>
