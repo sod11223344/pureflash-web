@@ -28,19 +28,27 @@ async function bytes(name, onBytes) {
   return all;
 }
 
-export async function load(ep, { onStatus, onBytes, threads, usePipeline = true } = {}) {
+// onnxruntime-web, its runtime files (a host may keep the 29 MB runtime in parts) and the thread count; shared by every engine
+export async function setupOrt(threads) {
   let ort;
   try { ort = await import("./vendor/ort/ort.all.min.mjs"); } catch (e) { throw new StageError("model", "تعذّر تحميل مكتبة التشغيل", e); }
   const base = new URL("./vendor/ort/", location.href).href, name = "ort-wasm-simd-threaded.jsep";
-  ort.env.wasm.wasmPaths = base;
-  try {                                                       // a static host may serve the 29 MB runtime in parts
+  let wasm = base + name + ".wasm";
+  try {
     const r = await fetch(base + name + ".wasm.json");
     if (r.ok && (r.headers.get("content-type") || "").includes("json")) {
-      const parts = (await r.json()).parts, blobs = [];
-      for (const p of parts) blobs.push(await (await fetch(base + p)).arrayBuffer());
-      ort.env.wasm.wasmPaths = { mjs: base + name + ".mjs", wasm: URL.createObjectURL(new Blob(blobs, { type: "application/wasm" })) };
+      const blobs = [];
+      for (const p of (await r.json()).parts) blobs.push(await (await fetch(base + p)).arrayBuffer());
+      wasm = URL.createObjectURL(new Blob(blobs, { type: "application/wasm" }));
     }
   } catch {}
+  ort.env.wasm.wasmPaths = { mjs: base + name + ".mjs", wasm };
+  ort.env.wasm.numThreads = threads || (crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1);
+  return ort;
+}
+
+export async function load(ep, { onStatus, onBytes, threads, usePipeline = true } = {}) {
+  const ort = await setupOrt(threads);
   if (ep === "webgpu" && usePipeline) {                      // GRU layers on our own WGSL kernels, the rest on WebGPU (see gpugru.js)
     ort.env.wasm.numThreads = 1;
     try {
@@ -51,7 +59,6 @@ export async function load(ep, { onStatus, onBytes, threads, usePipeline = true 
       return { ort, session, ep, threads: 1, pipeline: true };
     } catch (e) { log("session", "gpu pipeline unavailable, using the plain graph", String(e && e.message || e).slice(0, 160)); }
   }
-  ort.env.wasm.numThreads = threads || (crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 4) : 1);
   onStatus?.("model");
   const model = await bytes(MODEL, onBytes);
   onStatus?.("session");

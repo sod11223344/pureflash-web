@@ -19,6 +19,14 @@ Because these files are an adaptation of the weights, they are shared under the 
 <li><b>Code:</b> the model architecture is from kwatcharasupat/bandit-v2, Apache License 2.0.</li>
 </ul>
 
+<h2>GPU pipeline (Bandit v2)</h2>
+<ul><li>Files <code>models/seg/*</code> are the same Bandit v2 network cut at its 16 GRU layers (weights unchanged, GRU weights only transposed). The GRU layers are computed by PureFlash's own WGSL code. Same licences as above (weights CC BY-SA 4.0, code Apache-2.0).</li></ul>
+<h2>Speech recognition and translation models</h2>
+<ul>
+<li><b>Whisper Base</b> (multilingual) by OpenAI, converted to ONNX and quantised to int8 by the Transformers.js project (Xenova/whisper-base), licence <b>Apache-2.0</b> as stated on that repository; the original OpenAI Whisper release is MIT. Files <code>models/whisper/whisper-base/*</code>.</li>
+<li><b>opus-mt-en-ar</b> (English to Arabic) by Helsinki-NLP (OPUS-MT), ONNX int8 conversion by Xenova, upstream licence <b>Apache-2.0</b>. Files <code>models/whisper/opus-mt-en-ar/*</code>. The conversion repository itself states no licence; the upstream model's is used.</li>
+<li><b>Transformers.js</b> 3.7.6 (Hugging Face), Apache-2.0, in <code>vendor/whisper/</code>; only its two import lines were changed to use the bundled ONNX Runtime Web.</li>
+</ul>
 <h2>ONNX Runtime Web</h2>
 <p>Files under <code>vendor/ort/</code>: onnxruntime-web 1.31.1, © Microsoft Corporation, MIT licence.</p>
 

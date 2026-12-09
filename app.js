@@ -258,7 +258,7 @@ async function recordPart(item, video, a, b) {
 function aiPanel(item, video, localUrl) {
   const box = h("div");
   const draw = async () => {
-    const parts = [await deviceCard(item, video)];
+    const parts = [await deviceCard(item, video), asrCard(item, video), mtCard(item)];
     if (!bridge.there) parts.push(card(h("h2", {}, t("pc_engine")), dim(t("pc_absent"))));
     else if (!bridge.paired) {
       const code = h("input", { inputMode: "numeric", maxLength: 6, className: "grow", dir: "ltr", placeholder: "000000" });
@@ -271,6 +271,126 @@ function aiPanel(item, video, localUrl) {
   };
   draw();
   return [box];
+}
+
+// ---- speech recognition on this device: Whisper Base (multilingual) in a worker, the whole file in 60 s pieces
+let asrWorker = null;
+function toMono16k(chans) {
+  const n = Math.floor(chans[0].length / 3), out = new Float32Array(n);
+  for (let i = 0; i < n; i++) { let s = 0; for (const c of chans) s += c[3 * i] + c[3 * i + 1] + c[3 * i + 2]; out[i] = s / (3 * chans.length); }
+  return out;
+}
+function asrCard(item, video) {
+  const langs = [["ar", "العربية"], ["en", "English"], ["fr", "Français"], ["es", "Español"], ["de", "Deutsch"], ["it", "Italiano"], ["tr", "Türkçe"], ["ru", "Русский"], ["ja", "日本語"], ["zh", "中文"]];
+  const lang = h("select", {}, h("option", { value: "" }, t("auto")), ...langs.map(([v, l]) => h("option", { value: v }, l)));
+  const btn = h("button", { className: "primary", onclick: async () => {
+    if (item.cues.length && !confirm(t("replace_subs"))) return;
+    btn.disabled = true;
+    const id = "asr" + Date.now(), ctl = new AbortController(), job = { title: t("asr_job") + " · " + item.name, p: 0, abort: ctl };
+    local.set(id, job); toast(t("working"));
+    let stage = "read";
+    try {
+      const { extract } = await import("./audio.js"), file = await store.file(item), total = video.duration || 0, STEP = 60, cues = [], t0 = performance.now();
+      if (!(total > 0)) throw new Error(t("pick_range"));
+      asrWorker ||= new Worker("asrworker.js", { type: "module" });
+      ctl.signal.addEventListener("abort", () => { asrWorker?.terminate(); asrWorker = null; });
+      for (let at = 0; at < total - 1; at += STEP) {
+        if (ctl.signal.aborted) throw new DOMException("cancelled", "AbortError");
+        stage = "decode";
+        const got = await extract(file, at, Math.min(STEP, total - at), { onStage: s => { stage = s; } }), audio = toMono16k(got.channels);
+        stage = "process";
+        const w = asrWorker, res = await new Promise((ok, bad) => {
+          ctl.signal.addEventListener("abort", () => bad(new DOMException("cancelled", "AbortError")), { once: true });
+          w.onerror = e => bad(new Error(e.message || "worker"));
+          w.onmessage = ({ data: m }) => {
+            if (m.type === "log") log(m.stage, m.message, m.data);
+            else if (m.type === "stage") { stage = m.stage; job.stage = m.stage; paintTasks(); }
+            else if (m.type === "done") ok(m);
+            else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
+          };
+          w.postMessage({ type: "asr", id, audio, offset: at, lang: lang.value || null }, [audio.buffer]);
+        });
+        cues.push(...res.cues);
+        job.p = Math.min(1, (at + STEP) / total); job.stage = "process";
+        job.eta = (performance.now() - t0) / 1000 / job.p * (1 - job.p); paintTasks();
+      }
+      const clean = cues.filter((c, i) => !(i >= 2 && c.text === cues[i - 1].text && c.text === cues[i - 2].text));   // a repeating loop on silence is dropped
+      item.cues = clean.sort((x, y) => x.start - y.start); await store.put(item);
+      job.done = true; log("process", "asr done", { cues: clean.length, seconds: +((performance.now() - t0) / 1000).toFixed(1), audio: Math.round(total) });
+      toast(t("loaded_n").replace("{n}", clean.length));
+    } catch (e) {
+      const st = e.stage || stage; logError(st, e);
+      job.error = e.name === "AbortError" ? t("cancelled") : `${t("fail_at")} «${t("stage_" + st)}»: ${String(e.message || e).slice(0, 140)}`; toast(job.error);
+    } finally { btn.disabled = false; paintTasks(); }
+  } }, t("asr_run"));
+  return card(h("h2", {}, t("asr_title")), dim(t("asr_note")), h("div", { className: "row" }, lang, btn));
+}
+
+// ---- translation on this device: sentences are joined from the recognised pieces, translated as a whole (context), then cut back
+// onto the original timings in proportion to the source words. English -> Arabic only (opus-mt-en-ar, int8).
+function sentenceUnits(cues) {
+  const units = []; let cur = [];
+  cues.forEach((c, i) => {
+    if (cur.length && (cur.length >= 4 || c.start - cues[cur[cur.length - 1]].end > 1)) { units.push(cur); cur = []; }
+    cur.push(i);
+    if (/[.!?…؟]["')\]]*$/.test(c.text.trim()) && !/(?:Mr|Mrs|Ms|Dr|Prof)\.$/i.test(c.text.trim())) { units.push(cur); cur = []; }
+  });
+  if (cur.length) units.push(cur);
+  return units;
+}
+function splitByWeight(text, weights) {
+  if (weights.length === 1) return [text];
+  const words = text.split(/\s+/).filter(Boolean), total = weights.reduce((a, b) => a + b, 0) || 1, out = []; let from = 0, acc = 0;
+  weights.forEach((w, k) => {
+    acc += w;
+    const to = k === weights.length - 1 ? words.length : Math.max(from + 1, Math.min(words.length - (weights.length - k - 1), Math.round(words.length * acc / total)));
+    out.push(words.slice(from, to).join(" ")); from = to;
+  });
+  return out;
+}
+function mtCard(item) {
+  const btn = h("button", { className: "primary", onclick: async () => {
+    if (!item.cues.length) return toast(t("no_cues"));
+    btn.disabled = true;
+    const id = "mt" + Date.now(), ctl = new AbortController(), job = { title: t("mt_job") + " · " + item.name, p: 0, abort: ctl };
+    local.set(id, job); toast(t("working"));
+    let stage = "model";
+    try {
+      asrWorker ||= new Worker("asrworker.js", { type: "module" });
+      ctl.signal.addEventListener("abort", () => { asrWorker?.terminate(); asrWorker = null; });
+      // numbers are swapped for [1], [2]... before translating and put back afterwards: the small model otherwise rewrites them ("9.30" -> "30/9")
+      const units = sentenceUnits(item.cues), nums = [], texts = units.map((u, k) => {
+        nums[k] = []; return u.map(i => (item.cues[i].orig ?? item.cues[i].text)).join(" ").replace(/\d+(?:[.,:]\d+)*/g, m => `[${nums[k].push(m)}]`);
+      });
+      const t0 = performance.now(), w = asrWorker;
+      const res = await new Promise((ok, bad) => {
+        ctl.signal.addEventListener("abort", () => bad(new DOMException("cancelled", "AbortError")), { once: true });
+        w.onerror = e => bad(new Error(e.message || "worker"));
+        w.onmessage = ({ data: m }) => {
+          if (m.type === "log") log(m.stage, m.message, m.data);
+          else if (m.type === "stage") { stage = m.stage; job.stage = m.stage; paintTasks(); }
+          else if (m.type === "progress") { job.p = m.p; job.eta = (performance.now() - t0) / 1000 / Math.max(m.p, 0.01) * (1 - m.p); paintTasks(); }
+          else if (m.type === "mt-done") ok(m.texts);
+          else if (m.type === "error") bad(Object.assign(new Error(m.message), { stage: m.stage }));
+        };
+        w.postMessage({ type: "mt", id, texts });
+      });
+      units.forEach((u, k) => {
+        let tr = res[k]; const lost = [];
+        nums[k].forEach((n, j) => { const tag = `[${j + 1}]`; if (tr.includes(tag)) tr = tr.split(tag).join(n); else lost.push(n); });
+        if (lost.length) tr += ` (${lost.join(" ")})`;                 // a number the model dropped is never lost
+        const parts = splitByWeight(tr, u.map(i => Math.max(1, (item.cues[i].orig ?? item.cues[i].text).length)));
+        u.forEach((i, j) => { const c = item.cues[i]; c.orig ??= c.text; c.text = parts[j] || c.orig; });
+      });
+      await store.put(item); job.done = true; log("process", "mt done", { units: units.length, seconds: +((performance.now() - t0) / 1000).toFixed(1) });
+      toast(t("loaded_n").replace("{n}", item.cues.length));
+    } catch (e) {
+      const st = e.stage || stage; logError(st, e);
+      job.error = e.name === "AbortError" ? t("cancelled") : `${t("fail_at")} «${t("stage_" + st)}»: ${String(e.message || e).slice(0, 140)}`; toast(job.error);
+    } finally { btn.disabled = false; paintTasks(); }
+  } }, t("mt_run"));
+  const back = h("button", { onclick: async () => { for (const c of item.cues) if (c.orig !== undefined) { c.text = c.orig; delete c.orig; } await store.put(item); toast(t("done")); } }, t("mt_back"));
+  return card(h("h2", {}, t("mt_title")), dim(t("mt_note")), h("div", { className: "row" }, btn, back));
 }
 
 // ---- music removal on this device (Bandit v2 through onnxruntime-web): short clips
