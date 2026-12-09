@@ -2,6 +2,7 @@ import * as store from "./store.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
 import { probe, checkSTFT } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
+import { log, logError, dump, clear } from "./log.js";
 
 const $ = s => document.querySelector(s);
 const view = $("#view");
@@ -279,25 +280,31 @@ async function deviceCard(item, video) {
   const ep = caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
   const secs = h("select", {}, ...[10, 20, 30].map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
   const result = h("div");
-  const run = h("button", { className: "primary", disabled: !ep || item.size > AUDIO_LIMIT_BYTES, onclick: async () => {
+  const run = h("button", { className: "primary", disabled: !ep, onclick: async () => {
     run.disabled = true; result.replaceChildren();
     const id = "ai" + Date.now(), ctl = new AbortController(), job = { title: t("ondev_job") + " · " + item.name, p: 0, abort: ctl };
     local.set(id, job); toast(t("ondev_loading"));
+    let stage = "read";
     try {
-      const ai = await import("./ai.js");
+      const ai = await import("./ai.js"), { extract } = await import("./audio.js");
+      log("process", "start", { name: item.name, size: item.size, at: +video.currentTime.toFixed(1), secs: +secs.value, ep });
+      const got = await extract(await store.file(item), video.currentTime, +secs.value, { onStage: s => { stage = s; } });
+      const chans = got.channels;
+      stage = "model";
       if (!engine || engine.ep !== ep) engine = await ai.load(ep, { onBytes: n => { job.p = Math.min(0.05, n / 3e9); paintTasks(); } });
-      const audio = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(await (await store.file(item)).arrayBuffer());
-      const from = Math.floor(video.currentTime * 48000), to = Math.min(audio.length, from + (+secs.value) * 48000);
-      if (to - from < 48000) throw new Error(t("pick_range"));
-      const chans = [...Array(Math.min(2, audio.numberOfChannels)).keys()].map(c => audio.getChannelData(c).slice(from, to));
+      stage = "process";
       const t0 = performance.now();
       const clean = await ai.removeMusic(engine, chans, { signal: ctl.signal, onProgress: p => { job.p = 0.05 + p * 0.95; paintTasks(); } });
       const took = (performance.now() - t0) / 1000, blob = ai.wav(clean), url = URL.createObjectURL(blob);
+      log("process", "done", { seconds: chans[0].length / 48000, took: +took.toFixed(1), ep });
       job.done = true; paintTasks();
-      result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${(to - from) / 48000} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
+      result.replaceChildren(h("audio", { src: url, controls: true }), dim(`${(chans[0].length / 48000).toFixed(0)} ${t("sec")} → ${took.toFixed(0)} ${t("sec")} · ${ep}`),
         h("button", { onclick: () => download(blob, `${base(item.name)} no-music.wav`) }, "WAV ↓"));
     } catch (e) {
-      job.error = e.name === "AbortError" ? t("cancelled") : String(e.message || e).slice(0, 120); toast(job.error);
+      const st = e.stage || stage;
+      logError(st, e);
+      job.error = e.name === "AbortError" ? t("cancelled") : `${t("fail_at")} «${t("stage_" + st)}»: ${String(e.message || e).slice(0, 140)}`;
+      toast(job.error);
     } finally { run.disabled = false; paintTasks(); }
   } });
   return card(h("h2", {}, t("on_device")), dim(ep ? `${t("engine_is")} ${ep}` : t("no_engine")),
@@ -432,7 +439,28 @@ async function settings() {
         try { const r = await checkSTFT(); check.textContent = `STFT: ${t("max_error")} ${r.worst.toExponential(1)} · ${t("round_trip")} ${r.roundTripDb.toFixed(0)} dB · ${r.ms.toFixed(0)} ms`; }
         catch (e) { check.textContent = String(e.message || e); }
       } }, t("run_check")), check),
+    diagCard(),
     card(h("h2", {}, t("privacy")), dim(t("privacy_note")), h("a", { href: "licenses.html", className: "dim" }, t("licences")))];
+}
+
+// the log is plain text kept on the device: copy it and send it when something fails
+function diagCard() {
+  const box = h("textarea", { readOnly: true, rows: 8, dir: "ltr", className: "grow" });
+  const fill = () => { box.value = dump(); };
+  fill();
+  return card(h("h2", {}, t("diag")), dim(`${t("version")}: ${self.PF_VERSION || "?"}`), dim(t("diag_note")), box,
+    h("div", { className: "row" },
+      h("button", { className: "primary", onclick: async () => {
+        fill();
+        try { await navigator.clipboard.writeText(box.value); toast(t("copied")); }
+        catch { box.focus(); box.select(); box.setSelectionRange(0, box.value.length); toast(t("copy_manual")); }
+      } }, t("copy_log")),
+      h("button", { onclick: () => { clear(); fill(); } }, t("clear_log")),
+      h("button", { onclick: async () => {
+        for (const k of await caches.keys()) await caches.delete(k);
+        for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+        location.reload();
+      } }, t("refresh_app"))));
 }
 
 // ------------------------------------------------------------ router
@@ -477,6 +505,11 @@ addEventListener("hashchange", render);
 addEventListener("dragover", e => e.preventDefault());
 addEventListener("drop", e => e.preventDefault());
 setTimeout(() => $("#strike")?.remove(), 1500);
-if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
+if ("serviceWorker" in navigator && isSecureContext) {
+  // a new version of the app replaces the old one at once: reload one time when the new worker takes over
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && !sessionStorage.getItem("pf.reloaded")) { sessionStorage.setItem("pf.reloaded", "1"); location.reload(); } });
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(e => log("page", "service worker " + (e && e.message)));
+}
 await hello();
 render();

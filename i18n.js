@@ -1,4 +1,11 @@
 const S = {
+  fail_at: ["فشل في مرحلة", "Failed at stage"], stage_read: ["قراءة الملف", "reading the file"], stage_container: ["تحليل الحاوية", "reading the container"],
+  stage_decode: ["فك ترميز الصوت", "decoding the sound"], stage_model: ["تحميل النموذج", "loading the model"], stage_session: ["تهيئة المحرك", "starting the engine"],
+  stage_process: ["المعالجة", "processing"], stage_page: ["الصفحة", "page"],
+  diag: ["سجل التشخيص", "Diagnostic log"], version: ["الإصدار", "Version"], copy_log: ["نسخ السجل", "Copy the log"], clear_log: ["مسح السجل", "Clear the log"],
+  diag_note: ["نص تقني فقط (لا يحوي محتوى ملفاتك). انسخه وأرسله عند حدوث خطأ.", "Technical text only (no file contents). Copy it and send it when something fails."],
+  copied: ["نُسخ السجل", "Log copied"], copy_manual: ["حُدِّد النص: اضغط مطولًا ثم «نسخ»", "Text selected: long-press, then Copy"],
+  refresh_app: ["تحديث التطبيق ومسح الذاكرة المؤقتة", "Update the app and clear its cache"],
   licences: ["التراخيص والإشعارات", "Licences and notices"],
   pc_library: ["على كمبيوترك", "On your computer"], bring_here: ["نقل إلى هذا الجهاز", "Bring here"],
   sec: ["ث", "s"], ondev_run: ["إزالة الموسيقى من هذا الموضع", "Remove music from here"], ondev_job: ["إزالة الموسيقى على الجهاز", "On-device music removal"],

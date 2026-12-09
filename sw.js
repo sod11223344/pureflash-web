@@ -1,8 +1,9 @@
 // Offline use: the app's own files are kept; the computer API is never cached.
-const CACHE = "pureflash-web-2";
+importScripts("version.js");
+const CACHE = "pureflash-web-" + self.PF_VERSION;   // a new version number = a new cache; older ones are deleted on activation
 const BIG = "pureflash-engine-1";          // engine files: cached on first use, kept across app updates
 const FILES = ["./", "index.html", "styles.css", "boot.js", "app.js", "i18n.js", "store.js", "subs.js", "device.js", "stft.js",
-  "stft_reference.json", "ai.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
+  "stft_reference.json", "ai.js", "audio.js", "log.js", "version.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
 
 self.addEventListener("install", e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(caches.keys()

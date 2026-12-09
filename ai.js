@@ -1,23 +1,36 @@
 // Music removal on this device: Bandit v2 (ONNX) through onnxruntime-web. Experimental, short clips.
 import { stft, istft, BINS } from "./stft.js";
+import { log, StageError } from "./log.js";
 
 export const WINDOW = 4 * 48000, HOP = WINDOW / 2;            // 4 s windows, half overlapping
 const MODEL = "bandit_core_gpu";                              // folded graph, explicit Split sizes (WebGPU needs this)
 
 async function bytes(name, onBytes) {
-  // big files are stored as <= 20 MiB parts (free static hosts refuse larger files); fall back to a single file
+  // big files are stored as <= 20 MiB parts (free static hosts refuse larger files); fall back to a single file.
+  // One buffer of the final size is filled part by part: no second copy of the model in memory (matters on a phone).
   let parts = null;
   try { const r = await fetch(`models/${name}.json`); if (r.ok && (r.headers.get("content-type") || "").includes("json")) parts = await r.json(); } catch {}
   const list = parts ? parts.parts : [`models/${name}.onnx`];
-  const out = []; let done = 0;
-  for (const p of list) { const b = new Uint8Array(await (await fetch(p.startsWith("models/") ? p : `models/${p}`)).arrayBuffer()); out.push(b); done += b.length; onBytes?.(done); }
-  const all = new Uint8Array(out.reduce((s, b) => s + b.length, 0)); let o = 0;
+  let all = parts && parts.size ? new Uint8Array(parts.size) : null, done = 0;
+  const out = [];
+  for (const p of list) {
+    const url = p.startsWith("models/") ? p : `models/${p}`;
+    let r;
+    try { r = await fetch(url); } catch (e) { throw new StageError("model", `تعذّر تنزيل ${url}`, e); }
+    if (!r.ok) throw new StageError("model", `تعذّر تنزيل ${url} (HTTP ${r.status})`);
+    const b = new Uint8Array(await r.arrayBuffer());
+    if (all) { if (done + b.length > all.length) throw new StageError("model", "حجم النموذج لا يطابق الوصف"); all.set(b, done); } else out.push(b);
+    done += b.length; onBytes?.(done);
+  }
+  if (all) return all;
+  all = new Uint8Array(done); let o = 0;
   for (const b of out) { all.set(b, o); o += b.length; }
   return all;
 }
 
 export async function load(ep, { onStatus, onBytes } = {}) {
-  const ort = await import("./vendor/ort/ort.all.min.mjs");
+  let ort;
+  try { ort = await import("./vendor/ort/ort.all.min.mjs"); } catch (e) { throw new StageError("model", "تعذّر تحميل مكتبة التشغيل", e); }
   const base = new URL("./vendor/ort/", location.href).href, name = "ort-wasm-simd-threaded.jsep";
   ort.env.wasm.wasmPaths = base;
   try {                                                       // a static host may serve the 29 MB runtime in parts
@@ -32,7 +45,11 @@ export async function load(ep, { onStatus, onBytes } = {}) {
   onStatus?.("model");
   const model = await bytes(MODEL, onBytes);
   onStatus?.("session");
-  const session = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: "all" });
+  log("session", "create", { ep, bytes: model.length, threads: ort.env.wasm.numThreads });
+  let session;
+  try { session = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: "all" }); }
+  catch (e) { throw new StageError("session", "تعذّرت تهيئة المحرك (" + String(e && e.message || e).slice(0, 80) + ")", e); }
+  log("session", "ready", ep);
   return { ort, session, ep };
 }
 
