@@ -4,7 +4,7 @@ const CACHE = "pureflash-web-" + self.PF_VERSION;   // a new version number = a 
 const BIG = "pureflash-engine-1";          // runtime (vendor/) files: cached on first use, kept across app updates
 const MODELS = "pureflash-models-4";       // model files: bump the number whenever a file under models/ changes under the same name
 const FILES = ["./", "index.html", "styles.css", "boot.js", "app.js", "i18n.js", "store.js", "subs.js", "device.js", "stft.js",
-  "stft_reference.json", "ai.js", "aiworker.js", "gpugru.js", "dl.js", "memguard.js", "diag.js", "tune.js", "roofline.js", "validate.js", "mtbig.js", "editor.js", "aacfallback.js", "phonetest.html", "phonetest.js", "videodec.js", "vendor/mux/mp4-muxer.mjs", "asrworker.js", "audio.js", "log.js", "version.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
+  "stft_reference.json", "ai.js", "aiworker.js", "gpugru.js", "dl.js", "memguard.js", "diag.js", "tune.js", "roofline.js", "validate.js", "mtbig.js", "editor.js", "aacfallback.js", "avcnorm.js", "phonetest.html", "phonetest.js", "videodec.js", "vendor/mux/mp4-muxer.mjs", "asrworker.js", "audio.js", "log.js", "version.js", "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
 
 self.addEventListener("install", e => e.waitUntil(caches.open(CACHE).then(c => Promise.all(FILES.map(f => fetch(f, { cache: "reload" }).then(r => { if (!r.ok) throw new Error(f); return c.put(f, r); })))).then(() => self.skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(caches.keys()

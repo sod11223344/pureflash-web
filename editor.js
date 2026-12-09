@@ -5,6 +5,7 @@ import * as store from "./store.js";
 import { extract } from "./audio.js";
 import { lang } from "./i18n.js";
 import { openVideo, VideoSource, SeekSource } from "./videodec.js";
+import { mp4Output } from "./avcnorm.js";
 import { Muxer, ArrayBufferTarget, FileSystemWritableFileStreamTarget } from "./vendor/mux/mp4-muxer.mjs";
 
 const L = (ar, en) => lang() === "en" ? en : ar;
@@ -101,6 +102,8 @@ async function pickVideoConfig(W, H, fps) {
   for (const codec of CODECS) for (const hw of ["prefer-hardware", "no-preference"]) {
     const cfg = { codec, width: W, height: H, bitrate, framerate: fps, hardwareAcceleration: hw, avc: { format: "avc" } };
     try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) return cfg; } catch {}
+    const plain = { ...cfg }; delete plain.avc;
+    try { if ((await VideoEncoder.isConfigSupported(plain)).supported) return plain; } catch {}
   }
   return null;
 }
@@ -221,7 +224,7 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
   else target = new ArrayBufferTarget();
   const muxer = new Muxer({ target, video: { codec: "avc", width: W, height: H, frameRate: fps }, audio: aac ? { codec: "aac", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
   let fail = null;
-  const venc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { fail = e; } }); venc.configure(vcfg);
+  const venc = new VideoEncoder({ output: mp4Output(muxer), error: e => { fail = e; } }); venc.configure(vcfg);
   const aenc = aac ? await makeAac(muxer, acfg, e => { fail = e; }, force) : null;
   const cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(W, H) : Object.assign(document.createElement("canvas"), { width: W, height: H }), ctx = cv.getContext("2d", { alpha: false });
   const N = Math.ceil(T * fps), t0 = performance.now();
