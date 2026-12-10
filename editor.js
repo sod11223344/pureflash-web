@@ -299,6 +299,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
   const clock = h("span", { className: "dim" }), seek = h("input", { type: "range", min: 0, max: 1000, value: 0, oninput: () => { now = seek.value / 1000 * total(P); frame(true); } });
   const tl = h("div", { style: "position:relative;overflow-x:auto;border:1px solid var(--line);border-radius:12px;padding:6px;background:var(--bg)", dir: "ltr" });
   const inspector = h("div", {}), outBox = h("div", {});
+  for (const box of [outBox, inspector]) { const rc = box.replaceChildren.bind(box); box.replaceChildren = (...n) => rc(...n.flat().filter(x => x !== null && x !== undefined && x !== false)); }   // optional notes may be null
   const PXS = () => Math.max(6, Math.min(40, 900 / Math.max(10, total(P))));
 
   async function mediaFor(c) {
@@ -317,6 +318,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
       const c = o.c, m = await mediaFor(c), want = srcTime(o, now), g = Math.max(0, Math.min(1, gainOf(P, o, now))), cleanOk = m.a && c.clean && want >= c.clean.from && want <= c.clean.to;
       const v = m.v; v.playbackRate = Math.min(16, Math.max(0.0625, c.speed)); v.preservesPitch = true; v.muted = !!cleanOk || g === 0; v.volume = g;
       if (seeking || Math.abs(v.currentTime - want) > 0.35) v.currentTime = want;
+      if (seeking && v.readyState < 2) await new Promise(ok => { v.addEventListener("loadeddata", ok, { once: true }); setTimeout(ok, 1500); });   // first picture of a freshly opened clip
       if (m.a) { m.a.playbackRate = v.playbackRate; m.a.preservesPitch = true; m.a.volume = g; const aw = want - c.clean.from; if (cleanOk && (seeking || Math.abs(m.a.currentTime - aw) > 0.35)) m.a.currentTime = Math.max(0, aw); }
       const wantAudio = playing && cleanOk;
       if (playing && v.paused) v.play().catch(() => {}); if (!playing && !v.paused) v.pause();
@@ -371,7 +373,7 @@ export async function editorPage({ h, card, dim, toast, t, size, download, runCl
   }
   const paintAll = () => { paintTimeline(); paintInspector(); paintClock(); };
 
-  const addSel = h("select", {}, ...pickable.map(i => h("option", { value: i.id }, i.name)));
+  const addSel = h("select", {}, ...pickable.map(i => h("option", { value: i.id }, "⁨" + i.name + "⁩")));
   const imgIn = h("input", { type: "file", accept: "image/*", hidden: true, onchange: async e => { const f = e.target.files[0]; if (!f) return; if (f.size > 4 * 2 ** 20) return toast(L("الصورة أكبر من 4 ميجابايت", "Picture over 4 MB")); const src = await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(f); }); const x = { id: uid(), src, start: now, dur: 3, x: 0.05, y: 0.05, w: 0.2 }; P.images.push(x); sel = { kind: "image", id: x.id }; save(); paintAll(); frame(true); } });
   const projIn = h("input", { type: "file", accept: ".json,application/json", hidden: true, onchange: async e => { const f = e.target.files[0]; e.target.value = ""; if (!f) return; try { const o = JSON.parse(await f.text()); if (!Array.isArray(o.clips)) throw 0; const missing = o.clips.filter(c => !byId.has(c.item)).length; if (!confirm(L("استبدال المشروع الحالي؟", "Replace the current project?"))) return; restore(JSON.stringify(o)); save(); toast(missing ? L(`${missing} مقطع ملفه غير موجود في هذه المكتبة`, `${missing} clip(s) use files that are not in this library`) : L("فُتح المشروع", "Project opened")); } catch { toast(L("ملف مشروع غير صالح", "Not a valid project file")); } } });
   const opt = (v, a, b) => h("option", { value: v }, L(a, b));

@@ -194,7 +194,7 @@ async function library() {
   return [h("h1", {}, t("library")), theirs.length ? card(h("h2", {}, t("pc_library")), ...theirs.map(i => h("div", { className: "item" },
     h("span", { className: "name" }, h("bdi", {}, i.title)), h("span", { className: "tag" }, size(i.size)), h("button", { onclick: fetchBack(i) }, t("bring_here"))))) : null,
     items.length ? card(...libTools()) : null,
-    card(items.length ? [list] : dim(t("empty")))];
+    card(items.length ? [list] : dim(t("empty")))].filter(Boolean);
 }
 async function itemPage(id, tab = "subs") {
   const item = await store.get(id);
@@ -914,7 +914,7 @@ async function render() {
   try { nodes = await (pages[page] || home)(); }
   catch (e) { nodes = [card(h("p", { className: "bad" }, String(e.message || e)))]; }
   if (mine !== turn) return;
-  view.replaceChildren(...nodes);
+  view.replaceChildren(...[].concat(nodes).flat().filter(n => n !== null && n !== undefined && n !== false));
   view.classList.remove("in"); void view.offsetWidth; view.classList.add("in");
   if (page === "tasks") timer = setInterval(paintTasks, 1000);
 }
