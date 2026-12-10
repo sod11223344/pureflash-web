@@ -1,48 +1,94 @@
-// T0 page: runs t0worker.js and shows one report. Results are saved after every step, so a crash or reload keeps what was measured.
+// T0 page v2: every step runs in its own fresh worker (ended afterwards, so GPU/wasm/session memory is returned), every result is saved at once,
+// and a step that was running when the page reloaded is recorded as "crashed" and skipped on resume instead of looping.
 const $ = id => document.getElementById(id);
-let w = null;
-const ALL = ["2u_1M", "1u_1M", "2u_2.3M", "1u_2.3M", "2u_4M", "1u_4M", "2u_9M", "1u_9M"];
-const PRESETS = {
-  quick: { models: ["2u_1M", "2u_2.3M", "2u_4M"], windows: [96, 192], reps: 2, sustained: [{ model: "2u_2.3M", T: 192, seconds: 30, identity: true }] },
-  full: { models: ALL, windows: [96, 192, 384, 752], reps: 3, sustained: [{ model: "2u_1M", T: 192, seconds: 120, identity: true }, { model: "2u_2.3M", T: 192, seconds: 180 }, { model: "2u_4M", T: 192, seconds: 180 }, { model: "2u_9M", T: 192, seconds: 60 }] },
-};
-function render(R) {
-  if (!R) return;
-  const rows = R.models.map(m => {
-    const w = m.windows || [], g = T => w.find(x => x.T === T);
-    const c = m.check ? (m.check.pass ? '<span class="ok">PASS</span>' : '<span class="bad">FAIL</span>') : (m.error ? '<span class="bad">ERR</span>' : "…");
-    const cell = T => g(T) ? `${g(T).rtf}× <small>(${g(T).medMs} ms)</small>` : "–";
-    return `<tr><td>${m.name}</td><td>${m.fileMB ?? ""}</td><td>${m.createS ?? ""}</td><td>${c}</td><td>${cell(96)}</td><td>${cell(192)}</td><td>${cell(384)}</td><td>${cell(752)}</td><td>${m.error ? m.error.slice(0, 60) : ""}</td></tr>`;
+const KEY = "pf.t0v2";
+const MODELS = ["2u_1M", "1u_1M", "2u_2.3M", "1u_2.3M", "2u_4M", "1u_4M", "2u_9M", "1u_9M"];
+const SUST = { "2u_1M": { T: 192, seconds: 120, identity: true }, "2u_2.3M": { T: 192, seconds: 90 }, "2u_4M": { T: 192, seconds: 90 }, "2u_9M": { T: 192, seconds: 45 } };
+const WIN_STEPS = [["base", [96, 192]], ["w384", [384]], ["w752", [752]]];
+let S = load(), worker = null, stopFlag = false, running = false;
+function load() { try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.steps) return s; } catch {} return { steps: {}, models: {}, env: null, events: [], autorun: false, pending: null, started: new Date().toISOString() }; }
+function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
+const sid = (m, k) => m + "|" + k;
+const stepsOf = m => [...WIN_STEPS.map(x => x[0]), ...(SUST[m] ? ["sust"] : [])];
+const ev = t => { S.events.push(new Date().toISOString().slice(11, 19) + " " + t); if (S.events.length > 60) S.events.shift(); };
+
+// a step interrupted by a reload: record it
+if (S.pending) { const p = S.pending; S.steps[p.id] = { status: "crashed", note: "page reloaded during this step; last event: " + (p.last || "start"), at: new Date().toISOString() }; ev("CRASH " + p.id + " (" + (p.last || "start") + ")"); S.pending = null; save(); }
+
+function render() {
+  const cell = (m, k, T) => { const w = S.models[m]?.windows?.find(x => x.T === T), st = S.steps[sid(m, k)]; if (w) return `${w.rtf}× <small>${w.medMs} ms</small>`; return st && st.status !== "ok" ? `<span class="bad">${st.status}</span>` : "–"; };
+  const rows = MODELS.map(m => {
+    const d = S.models[m] || {}, chk = d.check ? (d.check.pass ? '<span class="ok">PASS</span>' : '<span class="bad">FAIL</span>') : "–";
+    const sus = SUST[m] ? (S.steps[sid(m, "sust")]?.status === "ok" ? `${d.sust.rtf}×<small> ${d.sust.rtfFirst}→${d.sust.rtfLast}</small>` : S.steps[sid(m, "sust")] ? `<span class="bad">${S.steps[sid(m, "sust")].status}</span>` : "–") : "";
+    return `<tr><td>${m}</td><td>${chk}</td><td>${cell(m, "base", 96)}</td><td>${cell(m, "base", 192)}</td><td>${cell(m, "w384", 384)}</td><td>${cell(m, "w752", 752)}</td><td>${sus}</td><td><button data-m="${m}" class="rm">تشغيل</button></td></tr>`;
   }).join("");
-  const sus = R.sustained.map(s => `<tr><td>${s.name}</td><td>${s.audioS ?? ""} s</td><td>${s.rtf ?? ""}×</td><td>${s.rtfFirst ?? ""}→${s.rtfLast ?? ""}</td><td>${s.slowdown ?? ""}</td><td>${s.p95Ms ?? ""}/${s.maxMs ?? ""}</td><td>${s.identityMaxErr !== undefined ? (s.identityPass ? '<span class="ok">' : '<span class="bad">') + s.identityMaxErr + "</span>" : ""}</td><td>${s.error || ""}</td></tr>`).join("");
-  $("tbl").innerHTML = `<h3>سرعة النافذة (أضعاف الزمن الحقيقي، وسيط)</h3><table><tr><th>النموذج</th><th>MB</th><th>إنشاء</th><th>مقارنة</th><th>1.0 s</th><th>2.0 s</th><th>4.1 s</th><th>8.0 s</th><th></th></tr>${rows}</table>` +
-    (sus ? `<h3>اختبار مستمر</h3><table><tr><th>النموذج</th><th>الصوت</th><th>السرعة</th><th>أول→آخر ثلث</th><th>تباطؤ</th><th>p95/أقصى ms</th><th>خطأ التطابق</th><th></th></tr>${sus}</table>` : "");
-  const L = [`PureFlash ${globalThis.PF_VERSION || ""} T0 · ${R.start} · ${navigator.userAgent}`, `ep ${R.ep}, ort ${R.ort}, gpu ${JSON.stringify(R.gpu)}, hw ${JSON.stringify(R.hw)}`];
-  for (const m of R.models) {
-    L.push(`${m.name}: file ${m.fileMB} MB, fetch ${m.fetchS} s, create ${m.createS} s, first run ${m.firstRunS} s, jsHeap ${m.jsHeapMB ?? "n/a"} MB` + (m.error ? `, ERROR ${m.error}` : ""));
-    if (m.check) L.push(`   check vs CPU reference: ${m.check.pass ? "PASS" : "FAIL"} maxAbs ${m.check.maxAbs} relRms ${m.check.relRms} nan ${m.check.nan} maskStd ${m.check.maskStd} changed ${m.check.outDiffersFromInput}`);
-    for (const x of m.windows || []) L.push(`   T=${x.T} (${x.sec} s): ${x.medMs} ms = stft ${x.stftMs} + run(+readback) ${x.runMs} + mask/istft ${x.postMs}; ${x.rtf}x`);
+  $("tbl").innerHTML = `<table><tr><th>النموذج</th><th>مطابقة</th><th>1.0 s</th><th>2.0 s</th><th>4.1 s</th><th>8.0 s</th><th>مستمر</th><th></th></tr>${rows}</table>`;
+  document.querySelectorAll(".rm").forEach(b => b.onclick = () => start([b.dataset.m], true));
+  $("rep").textContent = report(); $("copy").hidden = false; $("share").hidden = !navigator.share;
+}
+function report() {
+  const L = [`PureFlash ${globalThis.PF_VERSION || ""} T0 v2 · started ${S.started} · ${navigator.userAgent}`];
+  if (S.env) L.push(`ep ${$("ep").value}, ort ${S.env.ort}, gpu ${JSON.stringify(S.env.gpu)}, hw ${JSON.stringify(S.env.hw)}`);
+  for (const m of MODELS) {
+    const d = S.models[m]; if (!d && !stepsOf(m).some(k => S.steps[sid(m, k)])) continue;
+    L.push(`${m}: ${d ? `file ${d.fileMB} MB, fetch ${d.fetchS} s, create ${d.createS} s${d.firstRunS ? ", first run " + d.firstRunS + " s" : ""}` : ""}`);
+    if (d?.check) L.push(`   check vs CPU reference: ${d.check.pass ? "PASS" : "FAIL"} maxAbs ${d.check.maxAbs} relRms ${d.check.relRms} nan ${d.check.nan} maskStd ${d.check.maskStd} changed ${d.check.outDiffersFromInput}`);
+    for (const x of (d?.windows || []).sort((a, b) => a.T - b.T)) L.push(`   T=${x.T} (${x.sec} s): ${x.medMs} ms = stft ${x.stftMs} + run(+readback) ${x.runMs} + mask/istft ${x.postMs}; ${x.rtf}x`);
+    if (d?.sust) { const s = d.sust; L.push(`   sustained T=${s.T}: ${s.audioS} s audio in ${s.wallS} s = ${s.rtf}x, windows ${s.windows}, median ${s.medMs} ms, p95 ${s.p95Ms}, max ${s.maxMs}, first third ${s.rtfFirst}x, last third ${s.rtfLast}x, slowdown ${s.slowdown}${s.identityMaxErr !== undefined ? `, identity err ${s.identityMaxErr} ${s.identityPass ? "PASS" : "FAIL"}` : ""}`); }
+    for (const k of stepsOf(m)) { const st = S.steps[sid(m, k)]; if (st && st.status !== "ok") L.push(`   step ${k}: ${st.status.toUpperCase()} ${st.note || ""}`); }
   }
-  for (const s of R.sustained) L.push(`sustained ${s.name} T=${s.T}: ${s.error ? "ERROR " + s.error : `${s.audioS} s audio in ${s.wallS} s = ${s.rtf}x, windows ${s.windows}, median ${s.medMs} ms, p95 ${s.p95Ms}, max ${s.maxMs}, first third ${s.rtfFirst}x, last third ${s.rtfLast}x, slowdown ${s.slowdown}, identity err ${s.identityMaxErr ?? "n/a"} ${s.identityPass === undefined ? "" : s.identityPass ? "PASS" : "FAIL"}, jsHeap ${s.jsHeapMB ?? "n/a"} MB`}`);
-  if (R.fatal) L.push("FATAL " + R.fatal);
-  if (R.end) L.push("end " + R.end);
-  $("rep").textContent = L.join("\n"); $("copy").hidden = false; $("share").hidden = !navigator.share;
-  try { localStorage.setItem("pf.t0", JSON.stringify(R)); } catch {}
+  const bad = S.events.filter(e => /LOST|GPUERR|JSERR|CRASH/.test(e)); if (bad.length) L.push("events: " + bad.join(" | "));
+  return L.join("\n");
 }
-function run(preset) {
-  $("quick").disabled = $("full").disabled = true; $("stop").hidden = false; $("bar").style.display = ""; $("live").textContent = "…";
-  w = new Worker("t0worker.js", { type: "module" });
-  w.onmessage = ({ data: m }) => {
-    if (m.type === "log") $("live").textContent = m.text;
-    else if (m.type === "prog") $("live").textContent = `${m.model}: ${m.k}/${m.K} · ${m.au} s of audio in ${m.el} s · ${m.rtf}× · window ${m.ms} ms`;
-    else if (m.type === "result" || m.type === "done") render(m.R);
-    if (m.type === "done") finish();
-  };
-  w.onerror = e => { $("live").textContent = "worker error: " + (e.message || ""); finish(); };
-  w.postMessage({ ...PRESETS[preset], ep: $("ep").value, base: new URLSearchParams(location.search).get("base") || undefined });
+
+function runStep(m, k) {
+  return new Promise(done => {
+    const id = sid(m, k), cfg = { model: m, ep: $("ep").value, reps: 3, base: new URLSearchParams(location.search).get("base") || undefined };
+    if (k === "base") { cfg.check = true; cfg.windows = [96, 192]; } else if (k === "sust") cfg.sustained = { ...SUST[m] }; else cfg.windows = [Number(k.slice(1))];
+    S.pending = { id, last: "start" }; save();
+    const w = worker = new Worker("t0worker.js", { type: "module" }); let status = "ok", note = "", last = 0;
+    const d = () => (S.models[m] ||= { windows: [] });
+    const end = () => { try { w.terminate(); } catch {} if (worker === w) worker = null; S.steps[id] = { status, note, at: new Date().toISOString() }; S.pending = null; save(); render(); setTimeout(done, 400); };
+    w.onmessage = ({ data: x }) => {
+      const t = x.type;
+      if (t === "env") S.env = { ort: x.ort, gpu: x.gpu, hw: x.hw };
+      else if (t === "model") Object.assign(d(), { fileMB: x.fileMB, fetchS: x.fetchS, createS: x.createS });
+      else if (t === "begin") { S.pending.last = x.kind + (x.T ? " " + x.T : ""); }
+      else if (t === "check") { d().check = x.check; d().firstRunS = x.firstRunS; }
+      else if (t === "win") { d().windows = (d().windows || []).filter(q => q.T !== x.w.T).concat(x.w); }
+      else if (t === "sust") d().sust = x.row;
+      else if (t === "prog") { S.pending.last = `sust ${x.k}/${x.K}`; if (Date.now() - last > 1500) { last = Date.now(); $("live").textContent = `${m}: ${x.k}/${x.K} · ${x.au} s in ${x.el} s · ${x.rtf}× · ${x.ms} ms`; } }
+      else if (t === "lost") { ev(`LOST ${id} ${x.reason} ${x.message}`); status = "devicelost"; note = x.reason + " " + x.message; }
+      else if (t === "gpuerror") { ev(`GPUERR ${id} ${x.message}`); note += " gpu:" + x.message; }
+      else if (t === "jserror") ev(`JSERR ${id} ${x.message}`);
+      else if (t === "fail") { status = "error"; note = x.message; ev(`ERR ${id} ${x.message}`); return end(); }
+      else if (t === "done") return end();
+      save();
+      if (t !== "prog") $("live").textContent = `${m} · ${k}`;
+    };
+    w.postMessage(cfg);
+    w.onerror = e => { status = "error"; note = "worker error " + (e.message || ""); end(); };
+  });
 }
-function finish() { try { w?.terminate(); } catch {} $("quick").disabled = $("full").disabled = false; $("stop").hidden = true; $("bar").style.display = "none"; }
-$("quick").onclick = () => run("quick"); $("full").onclick = () => run("full"); $("stop").onclick = () => { finish(); $("live").textContent = "stopped"; };
+
+async function start(models, force) {
+  if (running) return; running = true; stopFlag = false; S.autorun = true; save();
+  $("full").disabled = true; $("stop").hidden = false; $("bar").style.display = "";
+  outer: for (const m of models) for (const k of stepsOf(m)) {
+    if (stopFlag) break outer;
+    const st = S.steps[sid(m, k)];
+    if (st && (st.status === "ok" || (!force && (st.status === "crashed" || st.status === "error" || st.status === "devicelost")))) continue;   // successful steps are never repeated; failed ones only on an explicit retry
+    if (force && st && st.status === "ok") continue;
+    if (force) delete S.steps[sid(m, k)];
+    $("live").textContent = `${m} · ${k}…`; await runStep(m, k);
+  }
+  running = false; S.autorun = false; save(); $("full").disabled = false; $("stop").hidden = true; $("bar").style.display = "none"; $("live").textContent = stopFlag ? "stopped" : "finished"; render();
+}
+$("full").onclick = () => start(MODELS, false);
+$("retry").onclick = () => { for (const [i, v] of Object.entries(S.steps)) if (v.status !== "ok") delete S.steps[i]; save(); start(MODELS, false); };
+$("stop").onclick = () => { stopFlag = true; try { worker?.terminate(); } catch {} if (S.pending) { delete S.steps[S.pending.id]; S.pending = null; } running = false; S.autorun = false; save(); $("stop").hidden = true; $("full").disabled = false; $("bar").style.display = "none"; $("live").textContent = "stopped"; render(); };
+$("reset").onclick = () => { if (confirm("مسح كل النتائج المحفوظة؟")) { localStorage.removeItem(KEY); location.reload(); } };
 $("copy").onclick = async () => { try { await navigator.clipboard.writeText($("rep").textContent); $("copy").textContent = "تم النسخ ✓"; } catch { const r = document.createRange(); r.selectNodeContents($("rep")); getSelection().removeAllRanges(); getSelection().addRange(r); } };
 $("share").onclick = () => navigator.share({ title: "PureFlash T0", text: $("rep").textContent }).catch(() => {});
-try { const old = JSON.parse(localStorage.getItem("pf.t0") || "null"); if (old) { render(old); $("live").textContent = "التقرير المحفوظ من آخر تشغيل (يبقى حتى لو أُغلقت الصفحة)."; } } catch {}
+render();
+if (S.autorun) { $("live").textContent = "استئناف تلقائي بعد إعادة التحميل (النتائج الناجحة لا تُعاد)…"; setTimeout(() => start(MODELS, false), 1500); }

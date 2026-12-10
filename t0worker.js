@@ -78,66 +78,70 @@ async function stream(ort, sess, L, R, T, margin, identity, onWin) {
   return { out: [oL, oR], times, wall: (performance.now() - t00) / 1000, audio: total / SR, windows: K };
 }
 
+// One message = one step group for ONE model (the page starts a fresh worker for every model and ends it afterwards, which returns all
+// GPU, wasm and session memory to the system). Events are posted as they happen so the page can save them before anything can go wrong.
+const SESS_OPTS = ep => ({ executionProviders: [ep], graphOptimizationLevel: "all", enableMemPattern: false, enableCpuMemArena: false });
+function watchDevice(ort) {
+  try {
+    const dev = ort.env.webgpu && ort.env.webgpu.device;
+    if (dev && !dev.__pfWatched) {
+      dev.__pfWatched = true;
+      dev.lost.then(i => post({ type: "lost", reason: i.reason, message: String(i.message || "").slice(0, 200) }));
+      dev.addEventListener("uncapturederror", e => post({ type: "gpuerror", message: String(e.error && e.error.message || e.error).slice(0, 200) }));
+    }
+  } catch {}
+}
+self.addEventListener("error", e => post({ type: "jserror", message: String(e.message || e).slice(0, 200) }));
+self.addEventListener("unhandledrejection", e => post({ type: "jserror", message: "rejection " + String(e.reason && e.reason.message || e.reason).slice(0, 200) }));
+
 onmessage = async ({ data: cfg }) => {
   if (cfg.base) BASE = cfg.base;
-  const R = { start: new Date().toISOString(), ep: cfg.ep, models: [], sustained: [], notes: [] };
+  const name = cfg.model;
   try {
-    const ort = await setupOrt(1); post({ type: "log", text: "onnxruntime-web ready (" + (ort.env.versions?.web || "?") + ")" });
-    R.ort = ort.env.versions?.web || "";
-    try { const a = await navigator.gpu?.requestAdapter(); if (a) { const i = a.info || (await a.requestAdapterInfo?.()) || {}; R.gpu = { vendor: i.vendor, arch: i.architecture, device: i.device, f16: a.features.has("shader-f16"), maxBuffer: a.limits.maxBufferSize, maxStorage: a.limits.maxStorageBufferBindingSize }; } else R.gpu = null; } catch (e) { R.gpu = "error " + e.message; }
-    R.hw = { cores: navigator.hardwareConcurrency, memGB: navigator.deviceMemory || null, isolated: self.crossOriginIsolated };
-    for (const name of cfg.models) {
-      const row = { name, windows: [] }; R.models.push(row);
-      try {
-        post({ type: "log", text: `${name}: loading` });
-        let t = performance.now(); const bytes = await modelBytes(name); row.fetchS = round((performance.now() - t) / 1000, 2); row.fileMB = round(bytes.length / 2 ** 20);
-        t = performance.now(); const sess = await ort.InferenceSession.create(bytes, { executionProviders: [cfg.ep], graphOptimizationLevel: "all" }); row.createS = round((performance.now() - t) / 1000, 2);
-        // correctness against the CPU reference of the same file (T = 96)
-        const T0 = 96, n0 = T0 * HOP, xs = signal(n0); t = performance.now(); const first = await window1(ort, sess, xs, T0, false); row.firstRunS = round((performance.now() - t) / 1000, 2);
-        const refBuf = new Float32Array(await (await fetch(`${BASE}ref_${name}.bin`)).arrayBuffer()), ref = [refBuf.subarray(0, n0), refBuf.subarray(n0, 2 * n0)];
-        let maxAbs = 0, se = 0, sr = 0, nan = 0;
-        for (let c = 0; c < 2; c++) for (let i = 0; i < n0; i++) { const v = first.y[c][i], d = v - ref[c][i]; if (!Number.isFinite(v)) nan++; else { maxAbs = Math.max(maxAbs, Math.abs(d)); se += d * d; sr += ref[c][i] * ref[c][i]; } }
-        let moved = 0; for (let i = 0; i < n0; i += 11) moved = Math.max(moved, Math.abs(first.y[0][i] - xs[0][i]));
-        row.check = { maxAbs: +maxAbs.toExponential(2), relRms: +Math.sqrt(se / Math.max(sr, 1e-12)).toExponential(2), nan, maskStd: round(first.maskStats.std, 3), outDiffersFromInput: round(moved, 3), pass: nan === 0 && maxAbs < 2e-3 && Math.sqrt(se / Math.max(sr, 1e-12)) < 2e-3 && first.maskStats.std > 0.05 && moved > 0.05 };
-        post({ type: "log", text: `${name}: check ${row.check.pass ? "PASS" : "FAIL"} maxAbs ${row.check.maxAbs} rel ${row.check.relRms}` });
-        for (const T of cfg.windows) {
-          const ms = [], parts = { stft: [], run: [], post: [] };
-          for (let r = 0; r < cfg.reps + 1; r++) {
-            const nT = T * HOP, w = await window1(ort, sess, signal(nT, r * 7919), T, false);
-            if (r === 0) continue;                                   // the first run of a new shape pays shader compilation
-            ms.push(w.ms.total); parts.stft.push(w.ms.stft); parts.run.push(w.ms.run); parts.post.push(w.ms.post);
-          }
-          const sec = T * HOP / SR, m = med(ms);
-          row.windows.push({ T, sec: round(sec, 2), medMs: Math.round(m), stftMs: Math.round(med(parts.stft)), runMs: Math.round(med(parts.run)), postMs: Math.round(med(parts.post)), rtf: round(sec * 1000 / m, 2) });
-          post({ type: "log", text: `${name} T=${T} (${round(sec, 1)} s): ${Math.round(m)} ms, ${round(sec * 1000 / m, 2)}x` });
-          post({ type: "result", R });
-        }
-        if (performance.memory) row.jsHeapMB = Math.round(performance.memory.usedJSHeapSize / 2 ** 20);
-        await sess.release();
-      } catch (e) { row.error = String(e && e.message || e).slice(0, 300); post({ type: "log", text: `${name}: ERROR ${row.error}` }); }
-      post({ type: "result", R });
+    const ort = await setupOrt(1);
+    let gpu = null;
+    try { const a = await navigator.gpu?.requestAdapter(); if (a) { const i = a.info || (await a.requestAdapterInfo?.()) || {}; gpu = { vendor: i.vendor, arch: i.architecture, f16: a.features.has("shader-f16"), maxBuffer: a.limits.maxBufferSize, maxStorage: a.limits.maxStorageBufferBindingSize }; } } catch (e) { gpu = "error " + e.message; }
+    post({ type: "env", ort: ort.env.versions?.web || "", gpu, hw: { cores: navigator.hardwareConcurrency, memGB: navigator.deviceMemory || null, isolated: self.crossOriginIsolated } });
+    let t = performance.now(); let bytes = await modelBytes(name); const fileMB = round(bytes.length / 2 ** 20), fetchS = round((performance.now() - t) / 1000, 2);
+    t = performance.now(); const sess = await ort.InferenceSession.create(bytes, SESS_OPTS(cfg.ep)); bytes = null; watchDevice(ort);
+    post({ type: "model", name, fileMB, fetchS, createS: round((performance.now() - t) / 1000, 2) });
+    if (cfg.check) {                                             // correctness against the CPU reference of the same file (T = 96)
+      const T0 = 96, n0 = T0 * HOP, xs = signal(n0); t = performance.now(); post({ type: "begin", kind: "check" });
+      const first = await window1(ort, sess, xs, T0, false), firstRunS = round((performance.now() - t) / 1000, 2);
+      const refBuf = new Float32Array(await (await fetch(`${BASE}ref_${name}.bin`)).arrayBuffer()), ref = [refBuf.subarray(0, n0), refBuf.subarray(n0, 2 * n0)];
+      let maxAbs = 0, se = 0, sr = 0, nan = 0;
+      for (let c = 0; c < 2; c++) for (let i = 0; i < n0; i++) { const v = first.y[c][i], d = v - ref[c][i]; if (!Number.isFinite(v)) nan++; else { maxAbs = Math.max(maxAbs, Math.abs(d)); se += d * d; sr += ref[c][i] * ref[c][i]; } }
+      let moved = 0; for (let i = 0; i < n0; i += 11) moved = Math.max(moved, Math.abs(first.y[0][i] - xs[0][i]));
+      const rel = Math.sqrt(se / Math.max(sr, 1e-12));
+      post({ type: "check", firstRunS, check: { maxAbs: +maxAbs.toExponential(2), relRms: +rel.toExponential(2), nan, maskStd: round(first.maskStats.std, 3), outDiffersFromInput: round(moved, 3), pass: nan === 0 && maxAbs < 2e-3 && rel < 2e-3 && first.maskStats.std > 0.05 && moved > 0.05 } });
     }
-    // sustained run: a long signal through the whole chain, window after window
-    for (const s of cfg.sustained || []) {
-      const row = { name: s.model, model: s.model, T: s.T, seconds: s.seconds };
-      try {
-        const bytes = await modelBytes(s.model), sess = await ort.InferenceSession.create(bytes, { executionProviders: [cfg.ep], graphOptimizationLevel: "all" });
-        const margin = 8192, [L, Rr] = signal(Math.round(s.seconds * SR));
-        await window1(ort, sess, signal(s.T * HOP), s.T, false);        // warm-up (shader compilation)
-        if (s.identity) {                                                 // the chain with the mask forced to "keep everything" must give the input back
-          const idn = await stream(ort, sess, L.subarray(0, Math.min(L.length, 6 * SR)), Rr.subarray(0, Math.min(Rr.length, 6 * SR)), s.T, margin, true);
-          let mx = 0; for (let i = 0; i < idn.out[0].length; i++) mx = Math.max(mx, Math.abs(idn.out[0][i] - L[i]), Math.abs(idn.out[1][i] - Rr[i]));
-          row.identityMaxErr = +mx.toExponential(2); row.identityPass = mx < 1e-3;
-        }
-        const series = [], res = await stream(ort, sess, L, Rr, s.T, margin, false, (k, K, ms, el, au) => { series.push([au, ms.total]); if (k % 3 === 0 || k === K) post({ type: "prog", model: s.model, k, K, el: round(el, 1), au: round(au, 1), ms: Math.round(ms.total), rtf: round(au / el, 2) }); });
-        const third = Math.max(1, Math.floor(res.times.length / 3)), a = res.times.slice(0, third), c = res.times.slice(-third);
-        Object.assign(row, { windows: res.windows, wallS: round(res.wall, 1), audioS: round(res.audio, 1), rtf: round(res.audio / res.wall, 2), medMs: Math.round(med(res.times)), p95Ms: Math.round(pct(res.times, 0.95)), maxMs: Math.round(Math.max(...res.times)),
-          firstThirdMs: Math.round(med(a)), lastThirdMs: Math.round(med(c)), slowdown: round(med(c) / Math.max(1, med(a)), 2), rtfFirst: round((s.T * HOP - 2 * margin) / SR * 1000 / med(a), 2), rtfLast: round((s.T * HOP - 2 * margin) / SR * 1000 / med(c), 2) });
-        if (performance.memory) row.jsHeapMB = Math.round(performance.memory.usedJSHeapSize / 2 ** 20);
-        await sess.release();
-      } catch (e) { row.error = String(e && e.message || e).slice(0, 300); }
-      R.sustained.push(row); post({ type: "result", R }); post({ type: "log", text: `sustained ${s.model}: ${row.error ? "ERROR " + row.error : row.rtf + "x, slowdown " + row.slowdown}` });
+    for (const T of cfg.windows || []) {
+      post({ type: "begin", kind: "win", T });
+      const ms = [], parts = { stft: [], run: [], post: [] };
+      for (let r = 0; r < cfg.reps + 1; r++) {
+        const w = await window1(ort, sess, signal(T * HOP, r * 7919), T, false);
+        if (r === 0) continue;                                   // the first run of a new shape pays shader compilation
+        ms.push(w.ms.total); parts.stft.push(w.ms.stft); parts.run.push(w.ms.run); parts.post.push(w.ms.post);
+      }
+      const sec = T * HOP / SR, m = med(ms);
+      post({ type: "win", w: { T, sec: round(sec, 2), medMs: Math.round(m), stftMs: Math.round(med(parts.stft)), runMs: Math.round(med(parts.run)), postMs: Math.round(med(parts.post)), rtf: round(sec * 1000 / m, 2) } });
     }
-  } catch (e) { R.fatal = String(e && e.stack || e).slice(0, 400); }
-  R.end = new Date().toISOString(); post({ type: "done", R });
+    if (cfg.sustained) {                                         // a long signal through the whole chain, window after window
+      const s = cfg.sustained; post({ type: "begin", kind: "sust" });
+      const margin = 8192, [L, Rr] = signal(Math.round(s.seconds * SR)), row = { T: s.T, seconds: s.seconds };
+      await window1(ort, sess, signal(s.T * HOP), s.T, false);   // warm-up
+      if (s.identity) {                                          // the chain with the mask forced to "keep everything" must give the input back
+        const idn = await stream(ort, sess, L.subarray(0, Math.min(L.length, 6 * SR)), Rr.subarray(0, Math.min(Rr.length, 6 * SR)), s.T, margin, true);
+        let mx = 0; for (let i = 0; i < idn.out[0].length; i++) mx = Math.max(mx, Math.abs(idn.out[0][i] - L[i]), Math.abs(idn.out[1][i] - Rr[i]));
+        row.identityMaxErr = +mx.toExponential(2); row.identityPass = mx < 1e-3;
+      }
+      const res = await stream(ort, sess, L, Rr, s.T, margin, false, (k, K, ms, el, au) => { if (k % 3 === 0 || k === K) post({ type: "prog", k, K, el: round(el, 1), au: round(au, 1), ms: Math.round(ms.total), rtf: round(au / el, 2) }); });
+      const third = Math.max(1, Math.floor(res.times.length / 3)), a = res.times.slice(0, third), c = res.times.slice(-third), keep = (s.T * HOP - 2 * margin) / SR * 1000;
+      Object.assign(row, { windows: res.windows, wallS: round(res.wall, 1), audioS: round(res.audio, 1), rtf: round(res.audio / res.wall, 2), medMs: Math.round(med(res.times)), p95Ms: Math.round(pct(res.times, 0.95)), maxMs: Math.round(Math.max(...res.times)),
+        firstThirdMs: Math.round(med(a)), lastThirdMs: Math.round(med(c)), slowdown: round(med(c) / Math.max(1, med(a)), 2), rtfFirst: round(keep / med(a), 2), rtfLast: round(keep / med(c), 2) });
+      post({ type: "sust", row });
+    }
+    await sess.release();
+    post({ type: "done" });
+  } catch (e) { post({ type: "fail", message: String(e && e.message || e).slice(0, 300) }); }
 };

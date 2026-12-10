@@ -12,7 +12,7 @@
 <p class="dim">شبكات بأوزان عشوائية (لا تفصل شيئًا): تقيس السرعة والذاكرة فقط عبر السلسلة الكاملة: STFT، الطي، الشبكة، القناع، عكس STFT، التداخل ونقل البيانات. يتحقق كل نموذج من ناتجه بمقارنته بحساب مرجعي على الكمبيوتر، ويُعاد المقطع المحفوظ إذا أُوقف القناع. السرعة النظرية ليست دليلًا على الجودة. أبقِ الشاشة مفتوحة وأوصل الهاتف بالشاحن؛ القياس الكامل يستغرق عدة دقائق.</p>
 <div class="card">
   <div class="row2"><label>المحرك <select id="ep"><option value="webgpu">WebGPU</option><option value="wasm">WASM (للمقارنة)</option></select></label></div>
-  <div class="row2"><button class="primary" id="quick">قياس سريع (3 نماذج، نحو دقيقتين)</button><button id="full">القياس الكامل (8 نماذج + اختبار مستمر)</button><button id="stop" hidden>إيقاف</button></div>
+  <div class="row2"><button class="primary" id="full">تشغيل/استئناف كل الاختبارات</button><button id="retry">إعادة المحاولة للفاشل فقط</button><button id="stop" hidden>إيقاف</button><button id="reset">مسح النتائج</button></div>
   <progress id="bar" style="width:100%;display:none"></progress><div id="live" class="dim"></div>
 </div>
 <div class="card"><div id="tbl"></div><pre id="rep"></pre><div class="row2"><button id="copy" hidden>نسخ التقرير</button><button id="share" hidden>مشاركة</button></div></div>
