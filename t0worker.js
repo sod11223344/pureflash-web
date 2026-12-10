@@ -120,6 +120,7 @@ onmessage = async ({ data: cfg }) => {
       const ms = [], parts = { stft: [], run: [], post: [] };
       for (let r = 0; r < cfg.reps + 1; r++) {
         const w = await window1(ort, sess, signal(T * HOP, r * 7919), T, false);
+        post({ type: "tick", r });
         if (r === 0) continue;                                   // the first run of a new shape pays shader compilation
         ms.push(w.ms.total); parts.stft.push(w.ms.stft); parts.run.push(w.ms.run); parts.post.push(w.ms.post);
       }
@@ -130,8 +131,9 @@ onmessage = async ({ data: cfg }) => {
       const s = cfg.sustained; post({ type: "begin", kind: "sust" });
       const margin = 8192, [L, Rr] = signal(Math.round(s.seconds * SR)), row = { T: s.T, seconds: s.seconds };
       await window1(ort, sess, signal(s.T * HOP), s.T, false);   // warm-up
+      post({ type: "tick" });
       if (s.identity) {                                          // the chain with the mask forced to "keep everything" must give the input back
-        const idn = await stream(ort, sess, L.subarray(0, Math.min(L.length, 6 * SR)), Rr.subarray(0, Math.min(Rr.length, 6 * SR)), s.T, margin, true);
+        const idn = await stream(ort, sess, L.subarray(0, Math.min(L.length, 6 * SR)), Rr.subarray(0, Math.min(Rr.length, 6 * SR)), s.T, margin, true, () => post({ type: "tick" }));
         let mx = 0; for (let i = 0; i < idn.out[0].length; i++) mx = Math.max(mx, Math.abs(idn.out[0][i] - L[i]), Math.abs(idn.out[1][i] - Rr[i]));
         row.identityMaxErr = +mx.toExponential(2); row.identityPass = mx < 1e-3;
       }
