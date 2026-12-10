@@ -1,6 +1,9 @@
 // Safety net for H.264 encoder output. MP4 needs length-prefixed NAL units plus an avcC record. A browser that returns Annex B (start codes, no description)
 // would give a file that no player opens (iPhone: Error 4). This turns such chunks into the MP4 form, and reports what the encoder really produced.
-const isStart = d => (d.length > 3 && d[0] === 0 && d[1] === 0 && d[2] === 1) || (d.length > 4 && d[0] === 0 && d[1] === 0 && d[2] === 0 && d[3] === 1);
+// A length-prefixed (AVC) sample is a chain of 4-byte lengths that ends exactly at the end of the data. Only data that is NOT such a chain and starts with a start code is Annex B.
+// (Checking the first bytes alone is wrong: an AVC NAL of 256-511 bytes begins 00 00 01 xx, which looks like a start code.)
+const isAvcChain = d => { let p = 0; while (p + 4 <= d.length) { const l = (d[p] << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3]) >>> 0; if (l < 1 || p + 4 + l > d.length) return false; p += 4 + l; } return p === d.length; };
+const isStart = d => !isAvcChain(d) && ((d.length > 3 && d[0] === 0 && d[1] === 0 && d[2] === 1) || (d.length > 4 && d[0] === 0 && d[1] === 0 && d[2] === 0 && d[3] === 1));
 function nals(d) {
   const out = []; let i = 0, s = -1;
   while (i + 2 < d.length) {

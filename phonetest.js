@@ -43,28 +43,44 @@ async function checkFile(item, expect) {
   const d = +/ok ([\d.]+)/.exec(o)[1]; if (Math.abs(d - expect) > 0.5) throw new Error(`duration ${d} s, expected ${expect}`);
   return { ok: true, d: `${o}, ${audio}, ${Math.round(f.size / 1024)} KB` };
 }
-// does our own reader + the WebCodecs decoder accept the file (separates "bad bitstream" from "bad container")
+// does our own reader + the WebCodecs decoder accept the file: decodes EVERY frame, and on failure says which frame and what the NAL units look like
 async function decodeProbe(file) {
   const i = await openVideo(file); if (!i) return "reader: no (codec or box not accepted)";
-  let n = 0, err = null; const dec = new VideoDecoder({ output: f => { n++; f.close(); }, error: e => { err = e; } }); dec.configure(i.cfg);
-  const buf = new Uint8Array(await file.slice(i.off[0], i.off[0] + i.sizes[0]).arrayBuffer()); dec.decode(new EncodedVideoChunk({ type: "key", timestamp: 0, data: buf }));
-  try { await dec.flush(); } catch (e) { err = e; } try { dec.close(); } catch {}
-  return `reader ok ${i.cfg.codec} ${i.w}×${i.h}, ${i.count} frames, first frame ${err ? "decode FAILED " + (err.message || err) : n ? "decoded" : "no output"}`;
+  const buf = new Uint8Array(await file.arrayBuffer()), nalOf = k => { const o = i.off[k], z = i.sizes[k], t = []; for (let p = o; p + 4 < o + z && t.length < 6;) { const l = (buf[p] << 24 | buf[p + 1] << 16 | buf[p + 2] << 8 | buf[p + 3]) >>> 0; if (l < 1 || p + 4 + l > o + z) { t.push("bad-len"); break; } t.push(buf[p + 4] & 31); p += 4 + l; } return t.join(","); };
+  let n = 0, err = null, sent = 0; const dec = new VideoDecoder({ output: f => { n++; f.close(); }, error: e => { err = e; } }); dec.configure(i.cfg);
+  for (let k = 0; k < i.count && !err; k++) {
+    dec.decode(new EncodedVideoChunk({ type: i.key[k] ? "key" : "delta", timestamp: Math.round((i.cts[k] - i.shift) * 1e6 / i.ts), data: buf.subarray(i.off[k], i.off[k] + i.sizes[k]) })); sent++;
+    if (k % 8 === 7) await new Promise(r => setTimeout(r, 5));
+  }
+  try { await dec.flush(); } catch (e) { err = err || e; } try { dec.close(); } catch {}
+  const keys = [...i.key].reduce((a, v, k) => v ? a.concat(k) : a, []).slice(0, 6).join(",");
+  let d = `reader ok ${i.cfg.codec} ${i.w}×${i.h}, ${i.count} frames, keys@${keys}, avcC ${hex(i.cfg.description, 14)}, decoded ${n}/${i.count}`;
+  if (err || n < i.count) { const k = Math.min(n, i.count - 1); d += `, FAILED (${err?.message || "short"}) near frame ${k} nal[${nalOf(k)}] size ${i.sizes[k]} key ${i.key[k]}; frame0 nal[${nalOf(0)}]`; }
+  return d;
 }
 
 async function run(o) {
   $("go").disabled = $("quick").disabled = true; out.replaceChildren(); lines.length = 0; bar.style.display = ""; bar.value = 0;
   lines.push(`PureFlash ${globalThis.PF_VERSION || ""} · ${new Date().toISOString().slice(0, 16)} · ${navigator.userAgent}`);
-  const caps = await probe(); let n = 0; const total = 8 + (o.speed ? 1 : 0) + (o.mt ? 1 : 0), tick = () => { bar.value = ++n / total; };
+  const caps = await probe(); let n = 0; const total = 9 + (o.speed ? 1 : 0) + (o.mt ? 1 : 0), tick = () => { bar.value = ++n / total; };
   await step("القدرات", async () => { tick(); return { ok: true, d: `WebGPU ${caps.webgpu}, f16 ${caps.gpuF16}, threads ${caps.threads}, cores ${caps.cores}, memory ${caps.memoryHint}, OPFS ${caps.opfs}, VideoEncoder ${!!globalThis.VideoEncoder}, VideoDecoder ${!!globalThis.VideoDecoder}, AudioEncoder ${!!globalThis.AudioEncoder}, engine ${caps.engine}` }; });
   await step("التخزين", async () => { tick(); const e = await navigator.storage?.estimate?.(); return { ok: !!e, d: e ? `${Math.round(e.usage / 1e6)} MB of ${Math.round(e.quota / 1e6)} MB` : "no estimate" }; });
+  await step("تخزين مباشر على القرص (OPFS)", async () => {
+    const mode = await store.streamMode(); if (!mode) return { ok: false, d: "غير متاح: الملفات الكبيرة تُبنى في الذاكرة (حد 400 MB)" };
+    const id = "pf-selftest-w-" + Date.now(), w = await store.openWritable(id), N = 24, blockMB = 4, blk = new Uint8Array(blockMB << 20);
+    for (let i = 0; i < N; i++) { blk.fill(i + 1); await w.write({ type: "write", data: blk, position: i * blk.length }); }
+    await w.write({ type: "write", data: new Uint8Array([9, 9, 9]), position: 5 }); await w.close();
+    const f = await (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("media")).getFileHandle(id)).getFile(), a = new Uint8Array(await f.slice(0, 8).arrayBuffer()), z = new Uint8Array(await f.slice(f.size - 2).arrayBuffer());
+    await (await (await navigator.storage.getDirectory()).getDirectoryHandle("media")).removeEntry(id); tick();
+    return { ok: f.size === N * blk.length && a[0] === 1 && a[5] === 9 && z[1] === N, d: `طريقة الكتابة: ${mode}, ${(f.size / 1048576) | 0} MB كُتبت وقُرئت بشكل صحيح` };
+  });
   // 1. a known-good MP4 (H.264 baseline, AAC-LC, yuv420p, faststart, made with FFmpeg) shipped with the site
   let ref = null;
   await step("ملف مرجعي صالح: تنزيله وفتحه", async () => {
     const r = await fetch("selftest_ref.mp4", { cache: "no-store" }); if (!r.ok) throw new Error("HTTP " + r.status);
     const blob = new Blob([await r.arrayBuffer()], { type: "video/mp4" }); ref = { id: "pf-selftest-ref-" + Date.now(), name: "selftest_ref.mp4", type: "video/mp4", added: Date.now(), cues: [], size: blob.size };
     await store.save(ref, new Response(blob).body); const f = await store.file(ref), a = await tryOpen(f), b = await tryOpen(blob); tick();
-    return { ok: a.startsWith("ok") && b.startsWith("ok"), d: `من المخزن: ${a}; من الذاكرة: ${b}; ${await decodeProbe(f).catch(e => "reader error " + e.message)}` };
+    const dp = await decodeProbe(f).catch(e => "reader error " + e.message); return { ok: a.startsWith("ok") && b.startsWith("ok") && !/FAILED|reader error/.test(dp), d: `من المخزن: ${a}; من الذاكرة: ${b}; ${dp}` };
   });
   // 2. a file made inside the browser by its own encoders
   let src = null;
@@ -73,7 +89,7 @@ async function run(o) {
     if (!src) throw new Error("لا فيديو اختبار");
     const f = await store.file(src), bytes = await f.arrayBuffer(), a = await tryOpen(f), b = await tryOpen(new Blob([bytes], { type: "video/mp4" }));
     const at = new TextDecoder().decode(new Uint8Array(bytes, 4, 12)).replace(/[^\x20-\x7e]/g, "."); tick();
-    return { ok: a.startsWith("ok") && b.startsWith("ok"), d: `من المخزن: ${a}; من الذاكرة: ${b}; ${at}; ${await decodeProbe(f).catch(e => "reader error " + e.message)}` };
+    const dp = await decodeProbe(f).catch(e => "reader error " + e.message); return { ok: a.startsWith("ok") && b.startsWith("ok") && !/FAILED|reader error/.test(dp), d: `من المخزن: ${a}; من الذاكرة: ${b}; ${at}; ${dp}` };
   });
   // 3. the real export path on the reference file (the file a user would import), both audio paths
   const made = [], P = item => ({ clips: [{ id: "c1", item: item.id, name: "t", from: 0, to: 3, speed: 1, vol: 1, clean: null }], texts: [{ id: "x", text: "PureFlash", start: 0.5, dur: 1.5, x: 0.1, y: 0.1, size: 0.1, color: "#ffd400" }], images: [], trans: "none", subs: false, res: "source", fps: 30 });
@@ -81,7 +97,7 @@ async function run(o) {
     await step(label, async () => {
       const it = item(); if (!it) throw new Error("لا ملف مصدر");
       const r = await exportProject(P(it), { cuesOf: () => [], fileOf: async k => store.file(await store.get(k)), onProgress: () => {}, force }); made.push(r.item);
-      const c = await checkFile(r.item, 3); tick(); return { ok: !r.info.noAudio && c.ok, d: `${c.d}, speed ${r.info.speedX.toFixed(1)}×, source reader ${r.info.decoder ? "decoder" : "seek"}, audio ${r.info.audio}` };
+      const c = await checkFile(r.item, 3); tick(); return { ok: !r.info.noAudio && c.ok, d: `${c.d}, speed ${r.info.speedX.toFixed(1)}×, source reader ${r.info.decoder ? "decoder" : "seek"}${r.info.decoderFallback ? " (decoder failed, fell back: " + r.info.decoderError + ")" : ""}, audio ${r.info.audio}` };
     });
   }
   if (o.speed) await step("سرعة إزالة الموسيقى (10 ثوانٍ)", async () => {

@@ -6,7 +6,7 @@ import { extract } from "./audio.js";
 import { lang } from "./i18n.js";
 import { openVideo, VideoSource, SeekSource } from "./videodec.js";
 import { mp4Output } from "./avcnorm.js";
-import { Muxer, ArrayBufferTarget, FileSystemWritableFileStreamTarget } from "./vendor/mux/mp4-muxer.mjs";
+import { Muxer, ArrayBufferTarget, StreamTarget } from "./vendor/mux/mp4-muxer.mjs";
 
 const L = (ar, en) => lang() === "en" ? en : ar;
 const KEY = "pf.project", DIP = 0.4, XF = 0.5;
@@ -150,9 +150,9 @@ export async function copyExport(P, { onProgress, signal, fileOf }, got) {
   const { a, b } = got.cut;
   const startS = secOf(a); let endS = 0; for (let i = a; i < b; i++) endS = Math.max(endS, secOf(i) + 1 / (info.count / info.duration));
   const lay = [{ c: { ...c, from: startS, to: Math.min(c.to, endS), speed: 1 }, start: 0, end: Math.min(c.to, endS) - startS, xin: 0, xout: 0 }], T = lay[0].end;
-  const opfs = navigator.storage?.getDirectory && globalThis.FileSystemFileHandle?.prototype.createWritable, id = uid();
+  const opfs = !!(await store.streamMode()), id = uid();
   let writable = null, target;
-  if (opfs) { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); writable = await (await d.getFileHandle(id, { create: true })).createWritable(); target = new FileSystemWritableFileStreamTarget(writable); }
+  if (opfs) { writable = await store.openWritable(id); target = new StreamTarget({ onData: (d, pos) => { Promise.resolve(writable.write({ type: "write", data: d, position: pos })).catch(() => {}); }, chunked: true, chunkSize: 1 << 24 }); }
   else { if (file.size > 400e6) throw new Error(L("هذا المتصفح يبني الملف في الذاكرة والملف كبير", "This browser builds the file in memory and the file is large")); target = new ArrayBufferTarget(); }
   const acfg = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 }, aac = await aacAvailable(acfg);
   const muxer = new Muxer({ target, video: { codec: /^avc/.test(info.codec) ? "avc" : "hevc", width: info.w, height: info.h }, audio: aac ? { codec: "aac", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
@@ -217,10 +217,10 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
   if (!vcfg) throw new Error(L("هذا الجهاز لا يرمّز الفيديو بهذه الدقة والمعدل", "This device cannot encode video at this size and frame rate"));
   const acfg = { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 };
   const aac = await aacAvailable(acfg, force);   // native AAC, else the bundled WebAssembly AAC encoder (Safari without audio WebCodecs)
-  const opfs = navigator.storage?.getDirectory && globalThis.FileSystemFileHandle?.prototype.createWritable;
+  const opfs = !!(await store.streamMode());
   if (!opfs && T * vcfg.bitrate / 8 > 400e6) throw new Error(L("هذا المتصفح يبني الملف في الذاكرة؛ اختر دقة أقل أو مدة أقصر (الحد نحو 400 ميجابايت)", "This browser builds the file in memory; choose a lower size or a shorter edit (limit about 400 MB)"));
   const id = uid(); let writable = null, target;
-  if (opfs) { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); writable = await (await d.getFileHandle(id, { create: true })).createWritable(); target = new FileSystemWritableFileStreamTarget(writable); }
+  if (opfs) { writable = await store.openWritable(id); target = new StreamTarget({ onData: (d, pos) => { Promise.resolve(writable.write({ type: "write", data: d, position: pos })).catch(() => {}); }, chunked: true, chunkSize: 1 << 24 }); }
   else target = new ArrayBufferTarget();
   const muxer = new Muxer({ target, video: { codec: "avc", width: W, height: H, frameRate: fps }, audio: aac ? { codec: "aac", numberOfChannels: 2, sampleRate: 48000 } : undefined, fastStart: opfs ? false : "in-memory", firstTimestampBehavior: "offset" });
   let fail = null;
@@ -232,7 +232,16 @@ export async function exportProject(P, { onProgress, signal, cuesOf, fileOf, for
     for (let i = 0; i < N; i++) {
       if (signal?.aborted) throw new DOMException("cancelled", "AbortError"); if (fail) throw fail;
       const t = i / fps, act = active(lay, t), layers = [];
-      for (const o of act) { const s = getSrc(o); layers.push({ o, ...(await s.frameAt(Math.max(0, srcTime(o, t)))) }); }
+      for (const o of act) {
+        let s = getSrc(o), r;
+        try { r = await s.frameAt(Math.max(0, srcTime(o, t))); }
+        catch (e) {   // the hardware decoder gave up on this file (seen on iPhone): carry on with the <video> reader instead of failing the export
+          if (s.kind !== "decoder" || force?.noFallback) throw e;
+          try { s.release(); } catch {} s = new SeekSource(files.get(o.c.item)); srcs.set(o.c.id, s); stats.decoderFallback = (stats.decoderFallback || 0) + 1; stats.decoderError = String(e && e.message || e).slice(0, 80);
+          r = await s.frameAt(Math.max(0, srcTime(o, t)));
+        }
+        layers.push({ o, ...r });
+      }
       draw(ctx, W, H, P, layers, t, cuesOf);
       const frame = new VideoFrame(cv, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
       venc.encode(frame, { keyFrame: i % (fps * 2) === 0 }); frame.close();

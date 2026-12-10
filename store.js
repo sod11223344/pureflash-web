@@ -20,9 +20,41 @@ async function tx(store, mode, work) {
 }
 
 async function opfsDir() {
-  if (!navigator.storage?.getDirectory || !globalThis.FileSystemFileHandle?.prototype.createWritable) return null;
+  if (!navigator.storage?.getDirectory) return null;
   try { return await (await navigator.storage.getDirectory()).getDirectoryHandle("media", { create: true }); }
   catch { return null; }
+}
+
+// How can a big file be written to disk here? "main" = FileSystemWritableFileStream; "worker" = synchronous access handle in a worker (Safari); null = not at all (IndexedDB / memory).
+let modeP = null;
+export function streamMode() {
+  return modeP || (modeP = (async () => {
+    if (!navigator.storage?.getDirectory) return null;
+    if (globalThis.FileSystemFileHandle?.prototype.createWritable) return "main";
+    if (typeof Worker === "undefined") return null;
+    return await new Promise(ok => {
+      let w; const end = v => { try { w?.terminate(); } catch {} ok(v); };
+      try { w = new Worker("opfswriter.js"); } catch { return ok(null); }
+      const t = setTimeout(() => end(null), 5000);
+      w.onmessage = ({ data: m }) => { clearTimeout(t); end(m.t === "ok" && m.v ? "worker" : null); }; w.onerror = () => { clearTimeout(t); end(null); };
+      w.postMessage({ t: "probe", id: 0 });
+    });
+  })());
+}
+// A writer with the same write({type,data,position}) / close / abort surface as FileSystemWritableFileStream, whichever way the browser allows.
+export async function openWritable(id) {
+  const mode = await streamMode(); if (!mode) return null;
+  if (mode === "main") return await (await (await opfsDir()).getFileHandle(id, { create: true })).createWritable();
+  const w = new Worker("opfswriter.js"); let seq = 0, err = null; const waits = new Map();
+  w.onmessage = ({ data: m }) => { const r = waits.get(m.id); waits.delete(m.id); if (m.t === "err") { err = new Error(m.e); r?.[1](err); } else r?.[0](m); };
+  w.onerror = e => { err = new Error(e.message || "writer worker"); for (const r of waits.values()) r[1](err); };
+  const call = (msg, tr) => new Promise((ok, no) => { const i = ++seq; waits.set(i, [ok, no]); w.postMessage({ ...msg, id: i }, tr || []); });
+  await call({ t: "open", name: id });
+  return {
+    write(c) { if (err) return Promise.reject(err); const d = c.data instanceof Uint8Array ? c.data.slice() : new Uint8Array(c.data.buffer ? c.data.buffer.slice(c.data.byteOffset, c.data.byteOffset + c.data.byteLength) : c.data); w.postMessage({ t: "write", pos: c.position, data: d }, [d.buffer]); return Promise.resolve(); },
+    async close() { try { await call({ t: "close" }); if (err) throw err; } finally { w.terminate(); } },
+    async abort() { try { await call({ t: "abort" }); } catch {} w.terminate(); },
+  };
 }
 
 export const list = async () => (await tx("items", "readonly", s => s.getAll())).sort((a, b) => b.added - a.added);
@@ -36,13 +68,16 @@ export async function room() {
 
 // Copy a stream (a picked file or a download) into local storage, reporting bytes written.
 export async function save(item, stream, onBytes, signal) {
-  const dir = await opfsDir();
+  const mode = await streamMode(), dir = mode ? await opfsDir() : null;
   let done = 0;
   const count = new TransformStream({ transform(chunk, out) { done += chunk.byteLength; onBytes?.(done); out.enqueue(chunk); } });
   if (dir) {
-    const handle = await dir.getFileHandle(item.id, { create: true });
-    try { await stream.pipeThrough(count, { signal }).pipeTo(await handle.createWritable(), { signal }); }
-    catch (e) { await dir.removeEntry(item.id).catch(() => {}); throw e; }
+    let sink = null;
+    try {
+      sink = await openWritable(item.id); const rd = stream.pipeThrough(count, { signal }).getReader(); let pos = 0;
+      for (;;) { const { value, done: fin } = await rd.read(); if (fin) break; await sink.write({ type: "write", data: value, position: pos }); pos += value.byteLength; }
+      await sink.close();
+    } catch (e) { await sink?.abort?.().catch(() => {}); await dir.removeEntry(item.id).catch(() => {}); throw e; }
     item.where = "opfs";
   } else {
     const blob = await new Response(stream.pipeThrough(count, { signal })).blob();
