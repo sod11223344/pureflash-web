@@ -946,5 +946,6 @@ if ("serviceWorker" in navigator && isSecureContext) {
   navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(e => log("page", "service worker " + (e && e.message)));
 }
 const first = hello();
-render();                                    // the page is drawn at once; the computer check never delays it
+render();
+setTimeout(() => store.purgeStale().catch(() => {}), 8000);   // remove leftovers of cut-short exports/imports (older than 6 h, owned by no job)                                    // the page is drawn at once; the computer check never delays it
 first.then(() => { if (bridge.there) render(); });

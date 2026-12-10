@@ -122,3 +122,12 @@ export async function orphans() {
   return { files, bytes };
 }
 export async function purgeOrphans(files) { const d = await opfsDir(); for (const n of files) await d?.removeEntry(n).catch(() => {}); }
+// Half-written files of exports/imports that were cut short (page closed, tab killed) are removed automatically once they are old enough that no live job can own them.
+export async function purgeStale(minAgeMs = 6 * 3600e3) {
+  const d = await opfsDir(); if (!d) return { n: 0, bytes: 0 };
+  const o = await orphans(); let n = 0, bytes = 0;
+  for (const name of o.files) {
+    try { const f = await (await d.getFileHandle(name)).getFile(); if (Date.now() - f.lastModified < minAgeMs) continue; await d.removeEntry(name); n++; bytes += f.size; } catch {}
+  }
+  return { n, bytes };
+}
