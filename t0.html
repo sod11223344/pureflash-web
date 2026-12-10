@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PureFlash · T0 قياس سرعة المحرك الخفيف</title>
+<link rel="stylesheet" href="styles.css">
+<style>body{padding:16px;max-width:720px;margin:0 auto}.row2{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}pre{white-space:pre-wrap;word-break:break-word;font-size:12px;direction:ltr;text-align:left;max-height:340px;overflow:auto}table{width:100%;border-collapse:collapse;font-size:12.5px;direction:ltr}td,th{border-bottom:1px solid #333;padding:4px 6px;text-align:right}th{color:#ffd400}.ok{color:#6ee7a0}.bad{color:#ff7b7b}</style>
+</head>
+<body>
+<h1>T0: قياس سرعة المحرك الخفيف قبل أي تدريب</h1>
+<p class="dim">شبكات بأوزان عشوائية (لا تفصل شيئًا): تقيس السرعة والذاكرة فقط عبر السلسلة الكاملة: STFT، الطي، الشبكة، القناع، عكس STFT، التداخل ونقل البيانات. يتحقق كل نموذج من ناتجه بمقارنته بحساب مرجعي على الكمبيوتر، ويُعاد المقطع المحفوظ إذا أُوقف القناع. السرعة النظرية ليست دليلًا على الجودة. أبقِ الشاشة مفتوحة وأوصل الهاتف بالشاحن؛ القياس الكامل يستغرق عدة دقائق.</p>
+<div class="card">
+  <div class="row2"><label>المحرك <select id="ep"><option value="webgpu">WebGPU</option><option value="wasm">WASM (للمقارنة)</option></select></label></div>
+  <div class="row2"><button class="primary" id="quick">قياس سريع (3 نماذج، نحو دقيقتين)</button><button id="full">القياس الكامل (8 نماذج + اختبار مستمر)</button><button id="stop" hidden>إيقاف</button></div>
+  <progress id="bar" style="width:100%;display:none"></progress><div id="live" class="dim"></div>
+</div>
+<div class="card"><div id="tbl"></div><pre id="rep"></pre><div class="row2"><button id="copy" hidden>نسخ التقرير</button><button id="share" hidden>مشاركة</button></div></div>
+<script src="version.js"></script>
+<script type="module" src="t0.js"></script>
+</body>
+</html>
