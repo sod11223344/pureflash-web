@@ -35,6 +35,8 @@ Because these files are an adaptation of the weights, they are shared under the 
 <h2>Japanese and Italian to English translation</h2>
 <p>Downloaded by your browser on request (not stored on this site) from huggingface.co: Xenova/opus-mt-ja-en and Xenova/opus-mt-it-en, ONNX int8 conversions of the Helsinki-NLP OPUS-MT models (Language Technology Research Group, University of Helsinki), licence <b>CC-BY-4.0</b>. Changes: converted to ONNX and quantised.</p>
 
+<h2>Dolby Digital decoder (AC-3, E-AC-3)</h2>
+<p>Used only when a film's sound is AC-3 or E-AC-3 and the browser cannot decode it itself. File under <code>vendor/ac3/</code>: the AC-3 extension of the Mediabunny project, version 1.66.7 (© Vanilagy and contributors, Mozilla Public License 2.0), which runs the AC-3 and E-AC-3 decoders of FFmpeg compiled to WebAssembly (GNU LGPL 2.1; licence texts are in that folder). It is loaded as a separate file; replacing it with another build of the same decoder is allowed. Source: https://github.com/Vanilagy/mediabunny/tree/main/packages/ac3</p>
 <h2>AAC encoder (fallback)</h2>
 <p>Used only when the browser has no built-in AAC encoder (some Safari versions). Files under <code>vendor/aac/</code>: the AAC encoder extension of the Mediabunny project (© Vanilagy and contributors, Mozilla Public License 2.0), which runs the AAC encoder of FFmpeg compiled to WebAssembly (GNU LGPL 2.1; licence texts are in that folder). It is loaded as a separate file; replacing it with another build of the same encoder is allowed. MP4 writing: mp4-muxer, MIT licence.</p>
 

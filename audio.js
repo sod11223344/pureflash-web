@@ -1,8 +1,11 @@
 // Sound out of a media file without reading the whole file: MP4/MOV/M4A are opened box by box (File.slice), only the part
 // asked for is read, AAC frames are wrapped in ADTS and decoded by the browser (decodeAudioData, then WebCodecs as a second way).
+// MKV/WebM is read the same way (mkv.js). Opus, Vorbis, FLAC and MP3 go to the browser's WebCodecs; AC-3 and E-AC-3 (Dolby, which
+// browsers do not decode) go to a small WebAssembly decoder loaded only when such a track is met (vendor/ac3).
 // WAV is cut from its PCM bytes. Everything else (MP3, Ogg, ...) falls back to decoding the file whole, within a size limit.
 import { log, StageError } from "./log.js";
 import { lang } from "./i18n.js";
+import { openMkv, packets as mkvPackets, pickTrack, kindOf } from "./mkv.js";
 
 const RATE = 48000, WHOLE_LIMIT = 120 * 2 ** 20;
 const ar = lang() === "ar";
@@ -82,6 +85,7 @@ function parseTrack(d, trak) {
   const scan = (s, e) => { for (const b of boxes(d, s, e)) { if (b.type === "esds") return b; if (b.type === "wave") { const r = scan(b.s, b.e); if (r) return r; } } return null; };
   const es = ver < 2 ? scan(e0 + 36 + (ver === 1 ? 16 : 0), e0 + esize) : null;
   if (es) { const { oti, asc } = parseEsds(d, es.s, es.e); trk.oti = oti; if (asc) { trk.asc = new Uint8Array(asc); trk.cfg = parseAsc(trk.asc); } }
+  if (ver < 2) for (const b of boxes(d, e0 + 36 + (ver === 1 ? 16 : 0), e0 + esize)) if (b.type === "dOps" || b.type === "dfLa") trk[b.type] = new Uint8Array(d.buffer.slice(d.byteOffset + b.s, d.byteOffset + b.e));
   const n = x => d.getUint32(x);
   trk.stts = []; for (let i = 0, c = n(stts.s + 4); i < c; i++) trk.stts.push([n(stts.s + 8 + i * 8), n(stts.s + 12 + i * 8)]);
   trk.constSize = n(stsz.s + 4); trk.count = n(stsz.s + 8);
@@ -157,9 +161,14 @@ export function downmix(ch) {
     }
     L[i] = l; R[i] = r;
   }
-  let pk = 0; for (let i = 0; i < n; i++) pk = Math.max(pk, Math.abs(L[i]), Math.abs(R[i]));
-  if (pk > 1) { const g = 1 / pk; for (let i = 0; i < n; i++) { L[i] *= g; R[i] *= g; } }
+  limit(L); limit(R);
   return [L, R];
+}
+
+// soft ceiling for downmixed peaks, sample by sample: the same sound always comes out the same, so the Studio's pieces of one
+// film keep one level (scaling each piece by its own peak gave every 90 s piece a different loudness)
+export function limit(x) {
+  for (let i = 0; i < x.length; i++) { const v = x[i], a = Math.abs(v); if (a > 0.9) x[i] = Math.sign(v) * (0.9 + 0.1 * Math.tanh((a - 0.9) / 0.1)); }
 }
 
 // planar Float32 at `rate` -> 48 kHz (browser resampler)
@@ -193,18 +202,21 @@ async function viaWebCodecs(frames, trk) {
 async function fromAac(file, trk, startS, durS, info) {
   const cfg = trk.cfg;
   if (!cfg || !trk.asc) throw new StageError("container", say("لا يوجد وصف ترميز AAC في الملف", "No AAC configuration in the file"));
-  if (!(cfg.ch in CHN)) throw new StageError("container", say("إعداد قنوات AAC غير مدعوم", "Unsupported AAC channel layout") + " (" + cfg.ch + ")");
   const { i, dts } = sampleAt(trk, startS * trk.timescale), end = sampleAt(trk, (startS + durS) * trk.timescale).i;
   const i0 = Math.max(0, i - 2), i1 = Math.min(trk.count, end + 2);
   const i0dts = dtsOf(trk, i0);
-  const frames = [];
-  for (const r of runs(trk, i0, i1)) {
-    const buf = new Uint8Array(await file.slice(r.off, r.off + r.len).arrayBuffer());
-    if (buf.length < r.len) throw new StageError("read", say("انتهى الملف قبل المتوقع (ملف ناقص أو غير مكتمل الاستيراد)", "The file ends early (incomplete import?)"));
-    let p = 0; for (let k = r.a; k < r.b; k++) { const sz = trk.sizes ? trk.sizes[k] : trk.constSize; frames.push(buf.subarray(p, p + sz)); p += sz; }
-  }
+  const frames = (await mp4Frames(file, trk, i0, i1)).map(f => f.data);
   info.frames = frames.length;
   const skip = Math.max(0, ((dts - i0dts) / trk.timescale) + (startS - dts / trk.timescale)) * RATE;
+  const chans = await aacChans(frames, trk, info);
+  const from = Math.round(skip), to = Math.min(chans[0].length, from + Math.round(durS * RATE));
+  return chans.map(c => c.slice(from, to));
+}
+
+// raw AAC frames -> stereo at 48 kHz (ADTS through decodeAudioData, then WebCodecs as a second way)
+async function aacChans(frames, trk, info) {
+  const cfg = trk.cfg;
+  if (!(cfg.ch in CHN)) throw new StageError("container", say("إعداد قنوات AAC غير مدعوم", "Unsupported AAC channel layout") + " (" + cfg.ch + ")");
   const total = frames.reduce((s, f) => s + f.length + 7, 0), all = new Uint8Array(total);
   let p = 0; for (const f of frames) { all.set(adts(cfg, f.length), p); p += 7; all.set(f, p); p += f.length; }
   let chans, tier = "adts";
@@ -215,8 +227,206 @@ async function fromAac(file, trk, startS, durS, info) {
     catch (e2) { log("decode", "WebCodecs failed", `${e2 && e2.name}: ${e2 && e2.message}`); throw new StageError("decode", say("المتصفح لم يستطع فك ترميز مسار AAC", "The browser could not decode the AAC track"), e2); }
   }
   info.tier = tier;
-  const from = Math.round(skip), to = Math.min(chans[0].length, from + Math.round(durS * RATE));
+  return chans;
+}
+
+// MP4 samples [i0, i1) -> [{ ts (seconds, first one only), data }]
+async function mp4Frames(file, trk, i0, i1) {
+  const out = [];
+  for (const r of runs(trk, i0, i1)) {
+    const buf = new Uint8Array(await file.slice(r.off, r.off + r.len).arrayBuffer());
+    if (buf.length < r.len) throw new StageError("read", say("انتهى الملف قبل المتوقع (ملف ناقص أو غير مكتمل الاستيراد)", "The file ends early (incomplete import?)"));
+    let p = 0; for (let k = r.a; k < r.b; k++) { const sz = trk.sizes ? trk.sizes[k] : trk.constSize; out.push({ ts: NaN, data: buf.subarray(p, p + sz) }); p += sz; }
+  }
+  if (out.length) out[0].ts = dtsOf(trk, i0) / trk.timescale;
+  return out;
+}
+
+// ------------------------------------------------------------ codecs other than AAC (MKV/WebM tracks, and MP4 with Opus, FLAC, MP3, AC-3, E-AC-3)
+const PREROLL = 0.3;   // seconds decoded before the asked-for start: Opus needs 80 ms of warm-up, the rest less
+const K = Math.SQRT1_2;
+// decoded planes -> stereo, in the decoders' channel order (WebCodecs and FFmpeg): 3 L R C, 4 L R SL SR, 5 L R C SL SR,
+// 6 L R C LFE SL SR, 7 L R C LFE BC SL SR, 8 L R C LFE BL BR SL SR. The centre (dialogue) and surrounds are kept, the LFE is not.
+class Stereo {
+  constructor() { this.parts = []; this.n = 0; this.multi = false; }
+  add(pl) {
+    const n = pl[0].length; if (!n) return;
+    let L, R;
+    if (pl.length === 1) { L = pl[0]; R = pl[0].slice(); }
+    else if (pl.length === 2) { L = pl[0]; R = pl[1]; }
+    else {
+      this.multi = true; L = pl[0].slice(); R = pl[1].slice();
+      const c = pl.length, both = (x, g) => { for (let i = 0; i < n; i++) { L[i] += g * x[i]; R[i] += g * x[i]; } }, side = (l, r, g) => { for (let i = 0; i < n; i++) { L[i] += g * l[i]; R[i] += g * r[i]; } };
+      if (c === 4) side(pl[2], pl[3], K);
+      else {
+        both(pl[2], K);
+        if (c === 5) side(pl[3], pl[4], K);
+        else if (c === 6) side(pl[4], pl[5], K);
+        else if (c === 7) { both(pl[4], 0.5); side(pl[5], pl[6], K); }
+        else if (c >= 8) { side(pl[4], pl[5], K); side(pl[6], pl[7], K); }
+      }
+    }
+    this.parts.push([L, R]); this.n += n;
+  }
+  done() {
+    const L = new Float32Array(this.n), R = new Float32Array(this.n); let k = 0;
+    for (const [l, r] of this.parts) { L.set(l, k); R.set(r, k); k += l.length; }
+    this.parts = [];
+    if (this.multi) { limit(L); limit(R); }
+    return [L, R];
+  }
+}
+
+async function wcDecode(cfg, pk, mix) {
+  if (typeof AudioDecoder === "undefined") throw new Error("WebCodecs AudioDecoder not available");
+  if (!cfg.description) delete cfg.description;
+  const sup = await AudioDecoder.isConfigSupported(cfg).catch(e => ({ e }));
+  if (!sup.supported) throw new Error(`AudioDecoder: ${cfg.codec} not supported${sup.e ? " (" + sup.e.message + ")" : ""}`);
+  let err = null, rate = cfg.sampleRate;
+  const dec = new AudioDecoder({
+    output: ad => { rate = ad.sampleRate; const pl = []; for (let c = 0; c < ad.numberOfChannels; c++) { const a = new Float32Array(ad.numberOfFrames); ad.copyTo(a, { planeIndex: c, format: "f32-planar" }); pl.push(a); } ad.close(); mix.add(pl); },
+    error: e => { err = e; } });
+  dec.configure(cfg);
+  let t = Math.round((pk[0].ts || 0) * 1e6);
+  for (const f of pk) {
+    if (err) break;
+    if (Number.isFinite(f.ts)) t = Math.max(t, Math.round(f.ts * 1e6));
+    dec.decode(new EncodedAudioChunk({ type: "key", timestamp: t++, data: f.data }));
+    if (dec.decodeQueueSize > 64) await new Promise(r => setTimeout(r, 0));
+  }
+  if (!err) await dec.flush().catch(e => { err ||= e; });
+  try { dec.close(); } catch {}
+  if (err) throw err;
+  return rate;
+}
+
+// AC-3 / E-AC-3: FFmpeg's decoder compiled to WebAssembly (Mediabunny's @mediabunny/ac3, MPL-2.0 + LGPL-2.1, see vendor/ac3), in a worker
+let ac3 = null;
+function ac3Worker() {
+  if (ac3) return ac3;
+  const w = new Worker(new URL("./vendor/ac3/ac3.worker.js", import.meta.url)), pend = new Map(); let id = 0;
+  const fail = err => { for (const p of pend.values()) p.no(err); pend.clear(); };
+  w.onmessage = e => { const p = pend.get(e.data.id); if (!p) return; pend.delete(e.data.id); e.data.success ? p.ok(e.data.data) : p.no(new Error(String(e.data.error?.message || e.data.error))); };
+  w.onerror = e => { e.preventDefault?.(); fail(new Error(e.message || "AC-3 decoder failed to start")); ac3 = null; w.terminate(); };
+  ac3 = { cmd: (command, tr) => new Promise((ok, no) => { const i = id++; pend.set(i, { ok, no }); w.postMessage({ id: i, command }, tr || []); }) };
+  return ac3;
+}
+const PCM = { "f32-planar": [Float32Array, true, 1], "f32": [Float32Array, false, 1], "s16-planar": [Int16Array, true, 32768], "s16": [Int16Array, false, 32768], "s32-planar": [Int32Array, true, 2147483648], "s32": [Int32Array, false, 2147483648] };
+function planesOf(c) {
+  const [T, planar, div] = PCM[c.format] || []; if (!T) throw new Error("decoder sample format " + c.format);
+  const a = new T(c.pcmData), n = c.sampleCount, pl = [];
+  for (let ch = 0; ch < c.channels; ch++) {
+    const o = new Float32Array(n);
+    if (planar) for (let i = 0; i < n; i++) o[i] = a[ch * n + i] / div; else for (let i = 0; i < n; i++) o[i] = a[i * c.channels + ch] / div;
+    pl.push(o);
+  }
+  return pl;
+}
+async function ac3Decode(codec, pk, mix) {
+  const w = ac3Worker(), { ctx } = await w.cmd({ type: "init-decoder", data: { codec } });
+  let rate = 48000;
+  const take = chunks => { for (const c of chunks) { rate = c.sampleRate; mix.add(planesOf(c)); } };
+  try {
+    const jobs = pk.map((f, i) => { const buf = f.data.slice().buffer; return w.cmd({ type: "decode", data: { ctx, encodedData: buf, timestamp: i } }, [buf]); });
+    jobs.forEach(j => j.catch(() => {}));
+    for (const j of jobs) take((await j).chunks);
+    take((await w.cmd({ type: "flush-decoder", data: { ctx } })).chunks);
+  } finally { w.cmd({ type: "close-decoder", data: { ctx } }).catch(() => {}); }
+  return rate;
+}
+
+// Opus head for WebCodecs from MP4's dOps box (big-endian, no magic) 
+function opusHead(dOps) {
+  const d = new DataView(dOps.buffer, dOps.byteOffset, dOps.byteLength), fam = dOps[10], ch = dOps[1];
+  const o = new Uint8Array(19 + (fam ? 2 + ch : 0)), v = new DataView(o.buffer);
+  o.set([79, 112, 117, 115, 72, 101, 97, 100, 1, ch]);
+  v.setUint16(10, d.getUint16(2), true); v.setUint32(12, d.getUint32(4), true); v.setInt16(16, d.getInt16(8), true); o[18] = fam;
+  if (fam) o.set(dOps.subarray(11, 13 + ch), 19);
+  return o;
+}
+
+const NAMES = { ac3: "AC-3 (Dolby Digital)", eac3: "E-AC-3 (Dolby Digital Plus)", opus: "Opus", vorbis: "Vorbis", flac: "FLAC", mp3: "MP3", pcm: "PCM" };
+// packets of a non-AAC track -> stereo at 48 kHz, starting at packet 0's time
+async function decodeOther(kind, pk, t, info) {
+  const mix = new Stereo(); let rate = t.rate, tier;
+  const cfg = { sampleRate: Math.round(t.rate), numberOfChannels: t.ch, description: t.desc || undefined };
+  if (kind === "pcm") {
+    const fl = /FLOAT/.test(t.codec), by = (t.depth || (fl ? 32 : 16)) / 8, ch = t.ch;
+    for (const f of pk) {
+      const d = new DataView(f.data.buffer, f.data.byteOffset, f.data.byteLength), n = Math.floor(f.data.length / (by * ch)), pl = Array.from({ length: ch }, () => new Float32Array(n));
+      for (let i = 0; i < n; i++) for (let c = 0; c < ch; c++) { const o = (i * ch + c) * by; pl[c][i] = fl ? (by === 8 ? d.getFloat64(o, true) : d.getFloat32(o, true)) : by === 2 ? d.getInt16(o, true) / 32768 : by === 3 ? (d.getUint8(o) | d.getUint8(o + 1) << 8 | d.getInt8(o + 2) << 16) / 8388608 : by === 4 ? d.getInt32(o, true) / 2147483648 : (d.getUint8(o) - 128) / 128; }
+      mix.add(pl);
+    }
+    tier = "pcm";
+  } else if (kind === "ac3" || kind === "eac3") {
+    try { rate = await wcDecode({ ...cfg, codec: kind === "ac3" ? "ac-3" : "ec-3" }, pk, mix); tier = "webcodecs"; }
+    catch (e) {
+      log("decode", "no native " + kind + ", using the bundled decoder", e && e.message);
+      if (mix.n) throw new StageError("decode", say("توقّف فك ترميز صوت Dolby في منتصفه", "Dolby decoding stopped part way"), e);
+      try { rate = await ac3Decode(kind, pk, mix); tier = "wasm-ac3"; }
+      catch (e2) { throw new StageError("decode", say("تعذّر فك ترميز صوت Dolby (AC-3/E-AC-3) في هذا المتصفح", "Dolby (AC-3/E-AC-3) sound could not be decoded in this browser"), e2); }
+    }
+  } else if (kind === "mp3") {
+    try { rate = await wcDecode({ ...cfg, codec: "mp3", description: undefined }, pk, mix); tier = "webcodecs"; }
+    catch (e) {
+      if (mix.n) throw new StageError("decode", say("المتصفح لم يستطع فك ترميز صوت MP3", "The browser could not decode the MP3 sound"), e);
+      const all = new Uint8Array(pk.reduce((s, f) => s + f.data.length, 0)); let p = 0; for (const f of pk) { all.set(f.data, p); p += f.data.length; }
+      try { const ab = await decodeBuffer(all.buffer); mix.add(Array.from({ length: ab.numberOfChannels }, (_, c) => ab.getChannelData(c))); rate = ab.sampleRate; tier = "mp3-whole"; }
+      catch (e2) { throw new StageError("decode", say("المتصفح لم يستطع فك ترميز صوت MP3", "The browser could not decode the MP3 sound"), e2); }
+    }
+  } else {
+    const codec = { opus: "opus", vorbis: "vorbis", flac: "flac" }[kind];
+    if (kind === "opus") {   // the container's times already account for the encoder's start padding: keep the decoder from dropping it a second time
+      cfg.sampleRate = 48000;
+      if (cfg.description && cfg.description.length >= 19) { cfg.description = cfg.description.slice(); cfg.description[10] = cfg.description[11] = 0; }
+    }
+    try { rate = await wcDecode({ ...cfg, codec }, pk, mix); tier = "webcodecs"; }
+    catch (e) { throw new StageError("decode", say(`المتصفح لم يستطع فك ترميز صوت ${NAMES[kind]}`, `The browser could not decode the ${NAMES[kind]} sound`), e); }
+  }
+  info.tier = tier;
+  if (!mix.n) throw new StageError("decode", say("لم يخرج صوت من مسار الصوت", "The audio track gave no sound"));
+  return to48k(mix.done(), rate);
+}
+
+const cut = (chans, firstTs, startS, durS) => {
+  const from = Math.max(0, Math.round((startS - firstTs) * RATE)), to = Math.min(chans[0].length, from + Math.round(durS * RATE));
   return chans.map(c => c.slice(from, to));
+};
+
+async function fromMp4Other(file, trk, kind, startS, durS, info) {
+  const t0 = Math.max(0, startS - PREROLL), i0 = sampleAt(trk, t0 * trk.timescale).i, i1 = Math.min(trk.count, sampleAt(trk, (startS + durS) * trk.timescale).i + 2);
+  const pk = await mp4Frames(file, trk, i0, i1);
+  if (!pk.length) throw new StageError("decode", say("الموضع المطلوب خارج الملف", "Position is outside the file"));
+  info.frames = pk.length;
+  const desc = kind === "opus" && trk.dOps ? opusHead(trk.dOps) : kind === "flac" && trk.dfLa ? (() => { const d = new Uint8Array(4 + trk.dfLa.length - 4); d.set([102, 76, 97, 67]); d.set(trk.dfLa.subarray(4), 4); return d; })() : null;
+  const chans = await decodeOther(kind, pk, { rate: kind === "opus" ? 48000 : trk.rate, ch: trk.channels || 2, desc, codec: trk.format }, info);
+  return cut(chans, pk[0].ts, startS, durS);
+}
+
+async function fromMkv(file, startS, durS, info) {
+  const m = await openMkv(file), { track, audio } = pickTrack(m.tracks);
+  info.tracks = audio.map(t => t.codec + (t.lang ? ":" + t.lang : "")).join(",");
+  if (!audio.length) throw new StageError("container", say("لا يوجد مسار صوتي في هذا الفيديو", "This video has no audio track"));
+  if (!track) {
+    const names = [...new Set(audio.map(t => t.codec.replace(/^A_/, "")))].join("، ");
+    throw new StageError("decode", say(`صوت هذا الفيلم بترميز ${names}، والمتصفح ما يقدر يفكّه. الصيغ المدعومة: AAC وDolby (AC-3 وE-AC-3) وOpus وVorbis وFLAC وMP3.`, `This film's sound is ${names}, which the browser cannot decode. Supported: AAC, Dolby (AC-3, E-AC-3), Opus, Vorbis, FLAC, MP3.`));
+  }
+  const kind = kindOf(track.codec);
+  info.codec = track.codec; info.audio = `${track.ch}ch ${track.rate}Hz${track.lang ? " " + track.lang : ""}${track.strip ? " stripped" : ""}`;
+  log("container", "audio track", info);
+  const pk = await mkvPackets(file, m, track, startS - PREROLL, startS + durS);   // times can start below 0 (encoder delay)
+  info.frames = pk.length;
+  if (!pk.length) throw new StageError("decode", say("الموضع المطلوب خارج الملف", "Position is outside the file"));
+  let chans;
+  if (kind === "aac") {
+    let asc = track.priv;
+    if (!asc || asc.length < 2) {   // old "A_AAC/MPEG4/LC/SBR" ids carry no config: build one from the track's rate and channels
+      const fi = Math.max(0, RATES.indexOf(Math.round(/SBR/.test(track.codec) ? track.rate / 2 : track.rate))), ot = /MAIN/.test(track.codec) ? 1 : /LTP/.test(track.codec) ? 4 : 2;
+      asc = new Uint8Array([ot << 3 | fi >> 1, (fi & 1) << 7 | (track.ch & 15) << 3]);
+    }
+    chans = await aacChans(pk.map(f => f.data), { cfg: parseAsc(asc), asc, rate: track.rate }, info);
+  } else chans = await decodeOther(kind, pk, { rate: track.outRate || track.rate, ch: track.ch, desc: track.priv, codec: track.codec, depth: track.depth }, info);
+  return cut(chans, pk[0].ts, startS, durS);
 }
 
 async function fromPcm(file, trk, startS, durS) {
@@ -247,7 +457,7 @@ async function fromWav(file, startS, durS) {
 }
 
 async function whole(file, startS, durS, info) {
-  if (file.size > WHOLE_LIMIT) throw new StageError("decode", say(`هذا النوع من الملفات يُفك كاملًا في الذاكرة، والملف أكبر من ${WHOLE_LIMIT / 2 ** 20} ميجابايت. استخدم MP4 أو MOV أو M4A أو WAV.`, `This file type is decoded whole in memory and the file exceeds ${WHOLE_LIMIT / 2 ** 20} MB. Use MP4, MOV, M4A or WAV.`));
+  if (file.size > WHOLE_LIMIT) throw new StageError("decode", say(`هذا النوع من الملفات يُفك كاملًا في الذاكرة، والملف أكبر من ${WHOLE_LIMIT / 2 ** 20} ميجابايت. استخدم MP4 أو MKV أو MOV أو M4A أو WAV.`, `This file type is decoded whole in memory and the file exceeds ${WHOLE_LIMIT / 2 ** 20} MB. Use MP4, MKV, MOV, M4A or WAV.`));
   let ab;
   try { ab = await decodeBuffer(await file.arrayBuffer()); }
   catch (e) { throw new StageError("decode", say("المتصفح لم يستطع فك ترميز صوت هذا الملف", "The browser could not decode this file's sound"), e); }
@@ -256,6 +466,7 @@ async function whole(file, startS, durS, info) {
   return downmix(Array.from({ length: ab.numberOfChannels }, (_, c) => ab.getChannelData(c))).map(c => c.slice(from, to));
 }
 
+const MP4_KIND = { "ac-3": "ac3", "ec-3": "eac3", Opus: "opus", fLaC: "flac", ".mp3": "mp3" };
 // -> { channels: Float32Array[] at 48 kHz, info }
 export async function extract(file, startS, durS, { onStage } = {}) {
   const info = { size: file.size, type: file.type || "?", name: (file.name || "").split(".").pop() };
@@ -267,6 +478,14 @@ export async function extract(file, startS, durS, { onStage } = {}) {
   let channels;
   stage("container");
   if (tag === "RIFF" && fourcc(head, 8) === "WAVE") { info.container = "wav"; stage("decode"); channels = await fromWav(file, startS, durS); info.tier = "wav"; }
+  else if (head.getUint32(0) === 0x1A45DFA3) {
+    info.container = "mkv"; stage("decode");
+    try { channels = await fromMkv(file, startS, durS, info); }
+    catch (e) {   // a small file the reader could not follow still has the browser's own whole-file decoding
+      if (file.size > WHOLE_LIMIT || (e instanceof StageError && /decode/.test(e.stage || ""))) throw e;
+      log("decode", "MKV reader failed, trying whole-file decoding", e && e.message); channels = await whole(file, startS, durS, info);
+    }
+  }
   else {
     const { moov, tops } = await findMoov(file);
     if (!moov && (at4 === "ftyp" || tops.includes("mdat") || tops.includes("ftyp")) && !tops.includes("moof")) {
@@ -286,6 +505,7 @@ export async function extract(file, startS, durS, { onStage } = {}) {
       stage("decode");
       if (trk.format === "mp4a" && (trk.oti === 0x40 || trk.oti === 0x67)) channels = await fromAac(file, trk, startS, durS, info);
       else if (trk.format === "sowt" || trk.format === "twos") { channels = await fromPcm(file, trk, startS, durS); info.tier = "pcm"; }
+      else if (MP4_KIND[trk.format] || (trk.format === "mp4a" && (trk.oti === 0x69 || trk.oti === 0x6B))) channels = await fromMp4Other(file, trk, MP4_KIND[trk.format] || "mp3", startS, durS, info);
       else { log("decode", "codec not handled by the demuxer, trying whole-file decoding", info.codec); channels = await whole(file, startS, durS, info); }
     }
   }
