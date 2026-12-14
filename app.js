@@ -3,7 +3,7 @@ import * as dl from "./dl.js";
 import { editorPage } from "./editor.js";
 import { diagPage } from "./diag.js";
 import { parse, seconds, stamp, toSRT, toVTT } from "./subs.js";
-import { probe, checkSTFT, windowSeconds, isIOS, tuneChoice, engineTier } from "./device.js";
+import { probe, checkSTFT, tuneChoice, engineTier } from "./device.js";
 import { t, setLang, lang } from "./i18n.js";
 import { log, logError, dump, clear } from "./log.js";
 
@@ -493,7 +493,7 @@ function detectSrc(cues) {
 }
 function mtCard(item) {
   const btn = h("button", { className: "primary", onclick: async () => {
-    if (!item.cues.length) return toast(t("no_cues"));
+    if (!item.cues.length) return toast(t("no_cues_mt"));
     const srcLang = detectSrc(item.cues); if (srcLang === "ar") return toast(document.documentElement.lang === "en" ? "The text is already Arabic" : "النص عربي أصلًا");
     btn.disabled = true;
     const id = "mt" + Date.now(), ctl = new AbortController(), job = { title: t("mt_job") + " · " + item.name, p: 0, abort: ctl };
@@ -562,13 +562,19 @@ function abBox(video, url, from, seconds) {
   return h("div", { className: "row" }, play, bA, bB);
 }
 
-async function deviceCard(item, video) {
+// engine by measurement: every finished run stores seconds per 4 s window for the engine used; once both are known the faster wins.
+// Before that: WebGPU (GRU on our own kernels, measured 1.2 s/window on the test PC) when a GPU adapter is really there, else threaded or single-thread wasm.
+// Shared by the clip test and the Studio, so a browser that has navigator.gpu but no usable adapter falls back to wasm in both.
+async function pickEngine() {
   const caps = await probe();
-  // engine by measurement: every finished run stores seconds per 4 s window for the engine used; once both are known the faster wins.
-  // Before that: WebGPU (GRU on our own kernels, measured 1.2 s/window on the test PC) when available, else threaded or single-thread wasm.
-  const speed = JSON.parse(localStorage.getItem("pf.speed") || "{}");
+  let speed = {}; try { speed = JSON.parse(localStorage.getItem("pf.speed") || "{}"); } catch {}
   const cpuOk = caps.wasm && (caps.threads || !caps.webgpu);
   const ep = caps.webgpu && cpuOk && speed.webgpu && speed.wasm ? (speed.webgpu <= speed.wasm ? "webgpu" : "wasm") : caps.webgpu ? "webgpu" : caps.wasm ? "wasm" : null;
+  return { caps, speed, ep };
+}
+
+async function deviceCard(item, video) {
+  const { caps, speed, ep } = await pickEngine();
   const secs = h("select", {}, ...(caps.mobile ? [10] : [10, 20, 30]).map(v => h("option", { value: v }, `${v} ${t("sec")}`)));
   const result = h("div");
   // honest time estimate from this device's own last measurement (seconds of work per 4 s of stereo audio); none until one run has finished
@@ -620,7 +626,7 @@ async function deviceCard(item, video) {
         const len = parts[0].raw.sum[0].length;
         clean = { took: Math.max(...parts.map(p => p.took)), channels: parts[0].raw.sum.map((_, c) => {
           const out = new Float32Array(len);
-          for (let n = 0; n < len; n++) { let s = 0, wgt = 0; for (const p of parts) { s += p.raw.sum[c][n]; wgt += p.raw.weight[c][n]; } out[n] = s / Math.max(wgt, 1e-6); }
+          for (let n = 0; n < len; n++) { let s = 0, wgt = 0; for (const p of parts) { s += p.raw.sum[c][n]; wgt += p.raw.weight[c][n]; } out[n] = wgt > 0 ? s / wgt : 0; }
           return out; }) };
       }
       const took = clean.took, perWin = took / (nch * Math.max(1, seconds / 4));   // seconds of work per 4 s of audio per channel, whatever the window size
@@ -845,12 +851,14 @@ function diagCard() {
       } }, t("refresh_app"))));
 }
 
-// music removal for one editor clip: the range is cut into 90 s pieces with 1 s margins (cropped afterwards), run on the GPU/WASM engine, and kept as a library sound
+// music removal for one editor clip: the range is cut into 90 s pieces with 1 s margins (cropped afterwards), run on the GPU/WASM engine, and kept as a library sound.
+// Neighbouring pieces are blended over their first half second (both are estimates of the same sound), so no click is left at the joins.
 async function runClean(it, c) {
-  const ai = await import("./ai.js"), { extract } = await import("./audio.js"), file = await store.file(it), ep = navigator.gpu ? "webgpu" : "wasm";
+  const { extract } = await import("./audio.js"), file = await store.file(it), { caps, ep } = await pickEngine();
+  if (!ep) throw new Error(t("no_engine"));
   const id = "clean" + Date.now(), ctl = new AbortController(), job = { title: t("job_separate") + " · " + it.name, p: 0, abort: ctl };
   local.set(id, job); paintTasks();
-  const PIECE = 90, M = 1, total = Math.max(1, Math.round((c.to - c.from) * 48000)), t0 = performance.now();
+  const PIECE = 90, M = 1, FADE = 24000, total = Math.max(1, Math.round((c.to - c.from) * 48000)), t0 = performance.now();
   try {
     await room(workers.length ? 0 : 800, id, ctl, job);
     while (workers.length < 1) workers.push(new Worker("aiworker.js", { type: "module" }));
@@ -859,7 +867,7 @@ async function runClean(it, c) {
     // the WAV is written while it is produced (header first, then 16-bit pieces): a film-length result never sits in memory
     const hdr = new DataView(new ArrayBuffer(44)), put = (o, s) => [...s].forEach((ch, i) => hdr.setUint8(o + i, ch.charCodeAt(0)));
     put(0, "RIFF"); hdr.setUint32(4, 36 + total * 4, true); put(8, "WAVEfmt "); hdr.setUint32(16, 16, true); hdr.setUint16(20, 1, true); hdr.setUint16(22, 2, true); hdr.setUint32(24, 48000, true); hdr.setUint32(28, 192000, true); hdr.setUint16(32, 4, true); hdr.setUint16(34, 16, true); put(36, "data"); hdr.setUint32(40, total * 4, true);
-    let a = c.from, written = 0, started = false;
+    let a = c.from, written = 0, started = false, tail = null;   // tail: the previous piece's result just after its end, per channel
     const body = new ReadableStream({ async pull(ctrl) {
       if (ctl.signal.aborted) throw new DOMException("cancelled", "AbortError");
       if (!started) { started = true; ctrl.enqueue(new Uint8Array(hdr.buffer)); return; }
@@ -874,10 +882,17 @@ async function runClean(it, c) {
           else if (m.type === "done") ok(m);
           else if (m.type === "error") bad(new Error(m.message));
         };
-        w.postMessage({ type: "run", ep, tune: tuneChoice(), window: Math.round(windowSeconds({ ios: isIOS(), memoryHint: navigator.deviceMemory }) * 48000), channels: chans }, chans.map(x => x.buffer));
+        w.postMessage({ type: "run", ep, tune: tuneChoice(), window: Math.round(caps.winSec * 48000), channels: chans }, chans.map(x => x.buffer));
       });
       const off = Math.round((a - s0) * 48000), len = Math.min(total - written, Math.round((b - a) * 48000)), out = new Int16Array(len * 2);
-      for (let i = 0; i < len; i++) for (let k = 0; k < 2; k++) out[i * 2 + k] = Math.max(-1, Math.min(1, res.channels[Math.min(k, res.channels.length - 1)][off + i] || 0)) * 32767;
+      const ch = k => res.channels[Math.min(k, res.channels.length - 1)], X = tail ? Math.min(tail[0].length, len) : 0;
+      for (let i = 0; i < len; i++) for (let k = 0; k < 2; k++) {
+        let v = ch(k)[off + i] || 0;
+        if (i < X) { const g = (i + 0.5) / X; v = tail[k][i] * (1 - g) + v * g; }
+        out[i * 2 + k] = Math.max(-1, Math.min(1, v)) * 32767;
+      }
+      const after = Math.min(FADE, ch(0).length - (off + len));
+      tail = after > 0 ? [0, 1].map(k => ch(k).slice(off + len, off + len + after)) : null;
       ctrl.enqueue(new Uint8Array(out.buffer)); written += len; a = b;
     } });
     const it2 = { id: crypto.randomUUID(), name: base(it.name) + " (no music).wav", type: "audio/wav", added: Date.now(), cues: [] };

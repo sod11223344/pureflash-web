@@ -75,7 +75,8 @@ export async function load(ep, { onStatus, onBytes, threads, usePipeline = true,
 // several workers, each with its own GPU pipeline, then share one file (the page JS of one pipeline leaves the GPU idle part of the time).
 export async function removeMusic(engine, channels, { onProgress, signal, window: W = WINDOW, hop = W * 3 / 4, shard, stats } = {}) {
   const { ort, session } = engine, n = channels[0].length;
-  const starts = []; for (let s = 0; s === 0 || s + hop < n; s += hop) starts.push(s);
+  // windows every `hop` until one reaches the end: the last up to W/2 of the sound used to get no window at all and came back silent
+  const starts = []; for (let s = 0; ; s += hop) { starts.push(s); if (s + W >= n) break; }
   // dual-mono (both channels identical, common in old films and phone clips): the model runs once and the result is copied, same output for half the work
   const dual = channels.length === 2 && (() => { const [x, y] = channels; for (let i = 0; i < n; i++) if (Math.abs(x[i] - y[i]) > 1e-5) return false; return true; })();
   const jobs = []; for (const s of starts) for (let c = 0; c < (dual ? 1 : channels.length); c++) jobs.push([s, c]);
@@ -105,7 +106,8 @@ export async function removeMusic(engine, channels, { onProgress, signal, window
   }
   if (dual) { sum[1] = sum[0].slice(); weight[1] = weight[0].slice(); }
   if (shard) return { sum, weight };
-  return sum.map((ch, c) => { for (let i = 0; i < n; i++) ch[i] /= Math.max(weight[c][i], 1e-6); return ch; });
+  // the fade is tiny but never zero at the outer edges of the first and last window; dividing by it exactly keeps those samples at full level
+  return sum.map((ch, c) => { const wt = weight[c]; for (let i = 0; i < n; i++) ch[i] = wt[i] > 0 ? ch[i] / wt[i] : 0; return ch; });
 }
 
 export function wav(channels, rate = 48000) {

@@ -53,7 +53,8 @@ export default {
     const u = new URL(req.url);
     if (req.method !== "GET") return json({ error: "method" }, 405);
     if (req.headers.get("sec-fetch-site") && req.headers.get("sec-fetch-site") !== "same-origin") return json({ error: "same-origin only" }, 403);
-    const org = req.headers.get("origin"); if (org && new URL(org).host !== u.host) return json({ error: "origin" }, 403);
+    const org = req.headers.get("origin"); let orgHost = null; try { orgHost = org && new URL(org).host; } catch {}   // "Origin: null" (sandboxed frames, some redirects) is not a URL: refuse it instead of crashing
+    if (org && orgHost !== u.host) return json({ error: "origin" }, 403);
     const kind = u.pathname === "/api/info" ? "info" : u.pathname === "/api/media" ? "media" : null;
     if (!kind) return json({ error: "not found" }, 404);
     const target = u.searchParams.get("url") || "";
