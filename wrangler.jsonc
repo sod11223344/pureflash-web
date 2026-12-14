@@ -3,6 +3,7 @@
   "name": "pureflash-web",
   "main": "worker.js",
   "compatibility_date": "2026-12-01",
+  "previews": {},
   "assets": {
     "directory": "./",
     "html_handling": "auto-trailing-slash",
